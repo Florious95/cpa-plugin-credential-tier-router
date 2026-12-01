@@ -107,14 +107,19 @@ func (r *runtime) recoverRestPauseIntent(ctx context.Context, index string) (boo
 	return true, nil
 }
 
-func (r *runtime) recoverRestPauseIntents(ctx context.Context) {
+func (r *runtime) recoverRestPauseIntents(ctx context.Context) error {
 	r.mu.Lock()
 	pending := maps.Clone(r.state.PendingRestPauses)
 	r.mu.Unlock()
+	var failures []error
 	for index := range pending {
 		if ctx.Err() != nil {
-			return
+			break
 		}
-		_, _ = r.recoverRestPauseIntent(ctx, index) // Leave failed reads pending; don't block healthy accounts.
+		// Leave ordinary failed reads pending; propagate failed TOS protection.
+		if _, err := r.recoverRestPauseIntent(ctx, index); errors.Is(err, errTOSProtection) {
+			failures = append(failures, err)
+		}
 	}
+	return errors.Join(failures...)
 }

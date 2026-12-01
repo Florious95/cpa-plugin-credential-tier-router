@@ -91,7 +91,8 @@ func ownsRestDisable(root map[string]any, expected string) bool {
 	return expected != "" && root["cpa_pause_id"] == expected && root["cpa_pause_restored"] != true
 }
 
-func (r *runtime) readRestPauseMarkers(ctx context.Context, files []authFile, cache map[string]quotaSnapshot) {
+func (r *runtime) readRestPauseMarkers(ctx context.Context, files []authFile, cache map[string]quotaSnapshot) error {
+	var failures []error
 	for i := range files {
 		f := &files[i]
 		f.RestPauseMarker, f.RestPauseReadFailed = "", false
@@ -101,8 +102,11 @@ func (r *runtime) readRestPauseMarkers(ctx context.Context, files []authFile, ca
 			continue
 		}
 		if nativeTOSStatus(f.StatusMessage) {
-			_, err := r.mergeTOS(f.AuthIndex, true)
-			f.TOSForbidden, f.RestPauseReadFailed, cache[f.AuthIndex] = true, err != nil, dropRest(q)
+			_, err := r.mergeTOS(ctx, f.AuthIndex, true)
+			f.TOSForbidden, cache[f.AuthIndex] = true, dropRest(q)
+			if err != nil {
+				failures = append(failures, err)
+			}
 			continue
 		}
 		doc, err := r.host.getAuth(ctx, f.AuthIndex)
@@ -112,9 +116,9 @@ func (r *runtime) readRestPauseMarkers(ctx context.Context, files []authFile, ca
 			f.RestPauseReadFailed = true
 			continue // Leave this credential and its rest untouched; service the other accounts.
 		}
-		forbidden, err := r.mergeTOS(f.AuthIndex, nativeTOSForbidden(root))
+		forbidden, err := r.mergeTOS(ctx, f.AuthIndex, nativeTOSForbidden(root))
 		if err != nil {
-			f.RestPauseReadFailed = true
+			failures = append(failures, err)
 			continue
 		}
 		if forbidden {
@@ -126,6 +130,7 @@ func (r *runtime) readRestPauseMarkers(ctx context.Context, files []authFile, ca
 			f.RestPauseMarker = marker
 		}
 	}
+	return errors.Join(failures...)
 }
 
 func eventRestUntil(quota quotaSnapshot, now time.Time, duration time.Duration, status int) time.Time {

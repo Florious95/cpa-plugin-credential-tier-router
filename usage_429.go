@@ -159,26 +159,30 @@ func (r *runtime) pauseAllAntigravityCredentials(ctx context.Context) (int, erro
 			continue
 		}
 		document, err := r.host.getAuth(ctx, file.AuthIndex)
+		var root map[string]any
 		if err == nil {
-			var root map[string]any
 			if err = json.Unmarshal(document.JSON, &root); err == nil && root == nil {
 				err = errors.New("AG认证文档不是JSON对象")
 			}
-			if err == nil {
-				_, err = r.mergeTOS(file.AuthIndex, nativeTOSForbidden(root) || nativeTOSStatus(file.StatusMessage))
+		}
+		forbidden, guardErr := r.mergeTOS(ctx, file.AuthIndex, nativeTOSForbidden(root) || nativeTOSStatus(file.StatusMessage))
+		if forbidden {
+			if guardErr != nil {
+				failures = append(failures, fmt.Errorf("停用TOS凭据%s失败: %w", file.AuthIndex, guardErr))
 			}
-			if err == nil {
-				if root["disabled"] == true && root["priority"] == float64(-1) {
-					continue
-				}
-				if root["disabled"] == false {
-					delete(root, "cpa_pause_restored") // New lock owns this fresh disable.
-				}
-				root["disabled"], root["priority"] = true, -1
-				var updated []byte
-				if updated, err = json.Marshal(root); err == nil {
-					err = r.host.saveAuth(ctx, firstText(document.Name, file.Name), updated)
-				}
+			continue // Never overwrite the newly written terminal marker with the old document.
+		}
+		if err == nil {
+			if root["disabled"] == true && root["priority"] == float64(-1) {
+				continue
+			}
+			if root["disabled"] == false {
+				delete(root, "cpa_pause_restored") // New lock owns this fresh disable.
+			}
+			root["disabled"], root["priority"] = true, -1
+			var updated []byte
+			if updated, err = json.Marshal(root); err == nil {
+				err = r.host.saveAuth(ctx, firstText(document.Name, file.Name), updated)
 			}
 		}
 		if err != nil {
@@ -199,14 +203,15 @@ func (r *runtime) enforcePoolLock429(ctx context.Context) error {
 	if !locked {
 		return nil
 	}
+	var restErr error
 	if r.loadErr == nil {
-		r.recoverRestPauseIntents(ctx)
+		restErr = r.recoverRestPauseIntents(ctx)
 	}
 	if restoring {
-		return nil // Keep the routing latch; never undo successful restore writes.
+		return restErr // Keep the routing latch; never undo successful restore writes.
 	}
 	_, err := r.pauseAllAntigravityCredentials(ctx)
-	return err
+	return errors.Join(restErr, err)
 }
 
 func (r *runtime) restorePool429(ctx context.Context) (plan, error) {
@@ -226,7 +231,9 @@ func (r *runtime) restorePool429(ctx context.Context) (plan, error) {
 	if r.loadErr != nil {
 		return plan{}, fmt.Errorf("load state: %w", r.loadErr)
 	}
-	r.recoverRestPauseIntents(ctx)
+	if err := r.recoverRestPauseIntents(ctx); err != nil {
+		return plan{}, err
+	}
 	if !restoring {
 		if _, err := r.pauseAllAntigravityCredentials(ctx); err != nil {
 			return plan{}, err
@@ -253,7 +260,9 @@ func (r *runtime) restorePool429(ctx context.Context) (plan, error) {
 	before, pending := r.state.Pool429Before, maps.Clone(r.state.PendingRestPauses)
 	r.mu.Unlock()
 	cfg.Providers = []string{"antigravity"}
-	r.readRestPauseMarkers(ctx, files, cache)
+	if err := r.readRestPauseMarkers(ctx, files, cache); err != nil {
+		return plan{}, err
+	}
 	var actual, planning, unowned []authFile
 	checked := make(map[string]bool, len(before))
 	incomplete := false
@@ -362,14 +371,15 @@ func (r *runtime) restorePool429(ctx context.Context) (plan, error) {
 	}
 	r.mu.Unlock()
 	if err == nil {
-		r.clearRestoredPauseIDs(ctx, clearIDs)
+		err = r.clearRestoredPauseIDs(ctx, clearIDs)
 	}
 	return result, err
 }
 
 // Cleanup is intentionally after the durable unlock commit. If it is
 // interrupted, an on-file ID has no matching lease and grants nothing.
-func (r *runtime) clearRestoredPauseIDs(ctx context.Context, ids map[string]string) {
+func (r *runtime) clearRestoredPauseIDs(ctx context.Context, ids map[string]string) error {
+	var failures []error
 	for index, id := range ids {
 		doc, err := r.host.getAuth(ctx, index)
 		if err != nil {
@@ -377,11 +387,16 @@ func (r *runtime) clearRestoredPauseIDs(ctx context.Context, ids map[string]stri
 		}
 		var root map[string]any
 		if !managedAuthFile(authFile{Name: doc.Name, Provider: "antigravity"}) ||
-			(doc.AuthIndex != "" && doc.AuthIndex != index) || json.Unmarshal(doc.JSON, &root) != nil ||
-			root["disabled"] != false || root["cpa_pause_id"] != id || root["cpa_pause_restored"] != true {
+			(doc.AuthIndex != "" && doc.AuthIndex != index) || json.Unmarshal(doc.JSON, &root) != nil || root == nil {
 			continue
 		}
 		if forbidden, err := r.mergeCurrentTOS(ctx, index, root); forbidden || err != nil || r.poolLocked429() {
+			if errors.Is(err, errTOSProtection) {
+				failures = append(failures, err)
+			}
+			continue
+		}
+		if root["disabled"] != false || root["cpa_pause_id"] != id || root["cpa_pause_restored"] != true {
 			continue
 		}
 		delete(root, "cpa_pause_id")
@@ -392,4 +407,5 @@ func (r *runtime) clearRestoredPauseIDs(ctx context.Context, ids map[string]stri
 			}
 		}
 	}
+	return errors.Join(failures...)
 }

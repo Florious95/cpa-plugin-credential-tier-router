@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -117,21 +118,33 @@ func (r *runtime) recordTOSLocked(index string) bool {
 	return changed
 }
 
-func (r *runtime) mergeTOS(index string, marked bool) (bool, error) {
+var errTOSProtection = errors.New("terminal TOS protection")
+
+// Caller holds commitMu. Keep the native marker and UUID revocation even when
+// the plugin ledger cannot be persisted: restart must not revive an old lease.
+func (r *runtime) mergeTOS(ctx context.Context, index string, marked bool) (bool, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.state.TOSForbidden[index].IsZero() && !marked {
+		r.mu.Unlock()
 		return false, nil
 	}
+	var ledgerErr error
 	if r.recordTOSLocked(index) {
-		return true, r.store.save(r.state)
+		ledgerErr = r.loadErr
+		if ledgerErr == nil {
+			ledgerErr = r.store.save(r.state)
+		}
+	}
+	r.mu.Unlock()
+	if err := errors.Join(ledgerErr, r.writeNativeTOS(ctx, index)); err != nil {
+		return true, errors.Join(errTOSProtection, err)
 	}
 	return true, nil
 }
 
 // A runtime marker may precede or outlive the physical host file write.
 func (r *runtime) mergeCurrentTOS(ctx context.Context, index string, root map[string]any) (bool, error) {
-	if forbidden, err := r.mergeTOS(index, nativeTOSForbidden(root)); forbidden || err != nil {
+	if forbidden, err := r.mergeTOS(ctx, index, nativeTOSForbidden(root)); forbidden || err != nil {
 		return forbidden, err
 	}
 	files, err := r.host.listAuth(ctx)
@@ -140,7 +153,7 @@ func (r *runtime) mergeCurrentTOS(ctx context.Context, index string, root map[st
 	}
 	for _, file := range files {
 		if file.AuthIndex == index && providerOf(file) == "antigravity" && nativeTOSStatus(file.StatusMessage) {
-			return r.mergeTOS(index, true)
+			return r.mergeTOS(ctx, index, true)
 		}
 	}
 	return false, nil

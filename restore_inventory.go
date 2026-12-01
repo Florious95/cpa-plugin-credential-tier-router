@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -28,6 +29,15 @@ func (r *runtime) verifyRestoreInventory(ctx context.Context, before map[string]
 		}
 		if managedAuthFile(file) {
 			checked[file.AuthIndex] = true
+			if nativeTOSStatus(file.StatusMessage) {
+				if _, err := r.mergeTOS(ctx, file.AuthIndex, true); err != nil {
+					return err
+				}
+				if !file.Disabled {
+					return fmt.Errorf("TOS credential %s became enabled; pool remains locked", file.AuthIndex)
+				}
+				continue
+			}
 		}
 		if !file.Disabled {
 			if !managedAuthFile(file) || !allowed[file.AuthIndex] {
@@ -38,8 +48,8 @@ func (r *runtime) verifyRestoreInventory(ctx context.Context, before map[string]
 			if err != nil || (doc.AuthIndex != "" && doc.AuthIndex != file.AuthIndex) || json.Unmarshal(doc.JSON, &root) != nil || root == nil {
 				return fmt.Errorf("cannot verify enabled credential %s before unlock", file.AuthIndex)
 			}
-			if forbidden, err := r.mergeTOS(file.AuthIndex, nativeTOSForbidden(root) || nativeTOSStatus(file.StatusMessage)); forbidden || err != nil {
-				return fmt.Errorf("TOS credential %s became enabled; pool remains locked", file.AuthIndex)
+			if forbidden, err := r.mergeTOS(ctx, file.AuthIndex, nativeTOSForbidden(root) || nativeTOSStatus(file.StatusMessage)); forbidden || err != nil {
+				return errors.Join(fmt.Errorf("TOS credential %s became enabled; pool remains locked", file.AuthIndex), err)
 			}
 		}
 	}

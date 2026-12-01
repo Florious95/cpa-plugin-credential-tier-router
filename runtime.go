@@ -165,8 +165,11 @@ func (r *runtime) configure(config settings) error {
 		r.recordHistory("429启动保护", 0, 1, "状态重写失败；保留调度拒绝闸与人工恢复端点："+safeError(err))
 	}
 	r.commitMu.Lock()
-	r.recoverRestPauseIntents(context.Background())
+	restErr := r.recoverRestPauseIntents(context.Background())
 	r.commitMu.Unlock()
+	if restErr != nil {
+		r.recordHistory("TOS启动保护", 0, 1, safeError(restErr))
+	}
 	if r.poolLocked429() {
 		if err := r.enforcePoolLock429(context.Background()); err != nil {
 			// A partial projection must not prevent capability registration:
@@ -525,15 +528,18 @@ func (r *runtime) applyPlanWithPoolLock(ctx context.Context, files []authFile, r
 			return fmt.Errorf("credential %s document is not a JSON object", credential.AuthIndex)
 		}
 		if providerOf(file) == "antigravity" {
-			forbidden, err := r.mergeTOS(credential.AuthIndex, nativeTOSForbidden(root) || nativeTOSStatus(file.StatusMessage))
+			forbidden, err := r.mergeTOS(ctx, credential.AuthIndex, nativeTOSForbidden(root) || nativeTOSStatus(file.StatusMessage))
 			if err == nil && !forbidden && !credential.ProposedDisabled {
 				forbidden, err = r.mergeCurrentTOS(ctx, credential.AuthIndex, root)
 			}
 			if err != nil {
 				return err
 			}
-			if forbidden && !credential.ProposedDisabled {
-				return fmt.Errorf("TOS credential %s cannot be enabled; replan required", credential.AuthIndex)
+			if forbidden {
+				if !credential.ProposedDisabled {
+					return fmt.Errorf("TOS credential %s cannot be enabled; replan required", credential.AuthIndex)
+				}
+				continue // The terminal projection already used the current file.
 			}
 		}
 		currentDisabled, isBoolean := root["disabled"].(bool)

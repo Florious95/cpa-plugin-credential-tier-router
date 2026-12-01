@@ -306,7 +306,9 @@ func (r *runtime) commitPoolTransition(ctx context.Context, observations map[str
 		return plan{}, fmt.Errorf("load state: %w", r.loadErr)
 	}
 	if apply {
-		r.recoverRestPauseIntents(ctx)
+		if err := r.recoverRestPauseIntents(ctx); err != nil {
+			return plan{}, err
+		}
 	}
 	files, err := r.host.listAuth(ctx)
 	if err != nil {
@@ -336,6 +338,9 @@ func (r *runtime) commitPoolTransition(ctx context.Context, observations map[str
 		cache[id] = observation
 	}
 	observedCache := cloneQuota(cache)
+	if err := r.readRestPauseMarkers(ctx, files, cache); err != nil {
+		return plan{}, err
+	}
 	planningConfig := cfg
 	if locked {
 		files = slices.DeleteFunc(slices.Clone(files), func(f authFile) bool { return providerOf(f) == "antigravity" })
@@ -354,7 +359,6 @@ func (r *runtime) commitPoolTransition(ctx context.Context, observations map[str
 		planningConfig.Providers = []string{"antigravity"}
 		planningConfig.ActivePoolSize = 0
 	}
-	r.readRestPauseMarkers(ctx, files, cache)
 	result, next := planPool(planningConfig, files, cache, pools, time.Now().UTC())
 	if managedOnly || hardPausedID != "" {
 		byID := make(map[string]authFile, len(files))
