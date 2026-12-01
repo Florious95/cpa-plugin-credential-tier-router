@@ -136,7 +136,7 @@ func (r *runtime) mergeTOS(ctx context.Context, index string, marked bool) (bool
 		}
 	}
 	r.mu.Unlock()
-	if err := errors.Join(ledgerErr, r.projectNativeTOS(ctx, index, true)); err != nil {
+	if err := errors.Join(ledgerErr, r.writeNativeTOS(ctx, index)); err != nil {
 		return true, errors.Join(errTOSProtection, err)
 	}
 	return true, nil
@@ -178,13 +178,8 @@ func (r *runtime) disableTOS(ctx context.Context, index string) error {
 	return r.writeNativeTOS(ctx, index)
 }
 
-// The explicit usage-event path also clears any old UUID on a terminal file.
+// Called under commitMu. Leave already terminal host files byte-for-byte unchanged.
 func (r *runtime) writeNativeTOS(ctx context.Context, index string) error {
-	return r.projectNativeTOS(ctx, index, false)
-}
-
-// Called under commitMu. Observations leave already terminal host files alone.
-func (r *runtime) projectNativeTOS(ctx context.Context, index string, preserveNative bool) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	doc, err := r.host.getAuth(ctx, index)
@@ -198,7 +193,7 @@ func (r *runtime) projectNativeTOS(ctx context.Context, index string, preserveNa
 		(root["type"] != nil && root["type"] != "antigravity") {
 		return fmt.Errorf("invalid TOS credential document for %s", index)
 	}
-	if preserveNative && root["disabled"] == true && nativeTOSForbidden(root) {
+	if root["disabled"] == true && nativeTOSForbidden(root) {
 		return nil // The persisted host marker already vetoes every old UUID after restart.
 	}
 	changed := root["disabled"] != true || root["disabled_reason"] != "TOS_VIOLATION" || root["priority"] != float64(-1)

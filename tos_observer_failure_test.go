@@ -112,6 +112,29 @@ func TestObservedAlreadyNativeTOSPreservesHostBytes(t *testing.T) {
 	}
 }
 
+func TestRepeatedTOSEventPreservesAlreadyNativeFileWith403LockOff(t *testing.T) {
+	r, h := newPool429Fixture(t)
+	r.state.Settings.PoolLock403Enabled = false
+	id := "fixture-ag-00"
+	seedExpiredIntent(r, h, id, `,"disabled_reason":"TOS_VIOLATION","preserved":"keep"`)
+	before := append([]byte(nil), h.docs[id]...)
+	writes := 0
+	h.onSave = func(bool) { writes++ }
+	for range 2 {
+		if err := r.handleUsage(context.Background(), http403Event(id, testTOS403)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if writes != 0 || !bytes.Equal(before, h.docs[id]) || !h.files[id].Disabled || r.poolLocked429() {
+		t.Fatalf("repeated TOS rewrote a native terminal credential or latched the pool: writes=%d", writes)
+	}
+	stored, err := r.store.load()
+	q := stored.Quota[id]
+	if err != nil || stored.TOSForbidden[id].IsZero() || q.ManagedRest || q.NeedsUnpause || q.PauseID != "" || len(stored.PendingRestPauses) != 0 {
+		t.Fatalf("repeated TOS left an original ledger lease: %+v, %v", q, err)
+	}
+}
+
 func TestObservedNativeTOSProjectsEvenWithHealthyState(t *testing.T) {
 	r, h := newPool429Fixture(t)
 	id := "fixture-ag-00"
