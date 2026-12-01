@@ -22,6 +22,7 @@ type authFile struct {
 	Type                string `json:"type,omitempty"`
 	Provider            string `json:"provider,omitempty"`
 	Status              string `json:"status,omitempty"`
+	StatusMessage       string `json:"status_message,omitempty"`
 	Disabled            bool   `json:"disabled"`
 	Unavailable         bool   `json:"unavailable"`
 	Priority            int    `json:"priority"`

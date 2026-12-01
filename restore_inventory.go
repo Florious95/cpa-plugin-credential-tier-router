@@ -38,7 +38,7 @@ func (r *runtime) verifyRestoreInventory(ctx context.Context, before map[string]
 			if err != nil || (doc.AuthIndex != "" && doc.AuthIndex != file.AuthIndex) || json.Unmarshal(doc.JSON, &root) != nil || root == nil {
 				return fmt.Errorf("cannot verify enabled credential %s before unlock", file.AuthIndex)
 			}
-			if forbidden, err := r.mergeTOS(file.AuthIndex, root); forbidden || err != nil {
+			if forbidden, err := r.mergeTOS(file.AuthIndex, nativeTOSForbidden(root) || nativeTOSStatus(file.StatusMessage)); forbidden || err != nil {
 				return fmt.Errorf("TOS credential %s became enabled; pool remains locked", file.AuthIndex)
 			}
 		}

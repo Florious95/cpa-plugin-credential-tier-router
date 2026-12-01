@@ -21,7 +21,7 @@ func (r *runtime) applyRestPause(ctx context.Context, index string, projection *
 		strings.TrimSpace(current.Name) != projection.name || json.Unmarshal(current.JSON, &root) != nil || root == nil {
 		return errors.Join(fmt.Errorf("cannot recheck rest credential %s", index), err, r.writeRestPauseIntent(index, restPauseIntent{}))
 	}
-	if forbidden, err := r.mergeTOS(index, root); forbidden || err != nil {
+	if forbidden, err := r.mergeCurrentTOS(ctx, index, root); forbidden || err != nil {
 		return errors.Join(fmt.Errorf("TOS credential %s cannot acquire managed rest", index), err)
 	}
 	if !sameRestDocument(current.JSON, projection.original) {
@@ -95,7 +95,7 @@ func (r *runtime) recoverRestPauseIntent(ctx context.Context, index string) (boo
 	if kind := firstText(credentialType, provider); kind != "" && !strings.EqualFold(kind, "antigravity") {
 		return false, r.writeRestPauseIntent(index, restPauseIntent{})
 	}
-	if forbidden, err := r.mergeTOS(index, root); forbidden || err != nil {
+	if forbidden, err := r.mergeCurrentTOS(ctx, index, root); forbidden || err != nil {
 		return false, err
 	}
 	if root["disabled"] != true || root["priority"] != float64(-1) || !ownsRestDisable(root, intent.PauseID) {

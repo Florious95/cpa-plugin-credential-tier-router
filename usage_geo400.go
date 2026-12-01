@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
@@ -45,7 +46,7 @@ func (r *runtime) prepareRestProjection(ctx context.Context, index string, statu
 	if kind, ok := root["type"]; ok && kind != "antigravity" {
 		return nil, fmt.Errorf("credential %s is not Antigravity", index)
 	}
-	if forbidden, err := r.mergeTOS(index, root); forbidden || err != nil {
+	if forbidden, err := r.mergeCurrentTOS(ctx, index, root); forbidden || err != nil {
 		return nil, err
 	}
 	if flag, present := root["disabled"]; present {
@@ -99,6 +100,11 @@ func (r *runtime) readRestPauseMarkers(ctx context.Context, files []authFile, ca
 		if providerOf(*f) != "antigravity" || !managedAuthFile(*f) || f.AuthIndex == "" {
 			continue
 		}
+		if nativeTOSStatus(f.StatusMessage) {
+			_, err := r.mergeTOS(f.AuthIndex, true)
+			f.TOSForbidden, f.RestPauseReadFailed, cache[f.AuthIndex] = true, err != nil, dropRest(q)
+			continue
+		}
 		doc, err := r.host.getAuth(ctx, f.AuthIndex)
 		var root map[string]any
 		if err != nil || (doc.AuthIndex != "" && doc.AuthIndex != f.AuthIndex) ||
@@ -106,7 +112,7 @@ func (r *runtime) readRestPauseMarkers(ctx context.Context, files []authFile, ca
 			f.RestPauseReadFailed = true
 			continue // Leave this credential and its rest untouched; service the other accounts.
 		}
-		forbidden, err := r.mergeTOS(f.AuthIndex, root)
+		forbidden, err := r.mergeTOS(f.AuthIndex, nativeTOSForbidden(root))
 		if err != nil {
 			f.RestPauseReadFailed = true
 			continue
@@ -168,7 +174,7 @@ func (r *runtime) rollbackRestProjection(ctx context.Context, index string, proj
 		!sameRestDocument(current.JSON, projection.paused) {
 		return fmt.Errorf("credential %s changed; rest rollback refused", index)
 	}
-	if forbidden, err := r.mergeTOS(index, nil); forbidden || err != nil {
+	if forbidden, err := r.mergeCurrentTOS(ctx, index, nil); forbidden || err != nil {
 		return err // Never replay a pre-TOS enabled document.
 	}
 	if err := r.host.saveAuth(ctx, projection.name, projection.original); err != nil {
@@ -236,15 +242,18 @@ func (r *runtime) handleUsage(ctx context.Context, raw []byte) error {
 	case 403:
 		index := firstText(event.AuthIndex, event.AuthID)
 		var tosIndex string
-		if isGoogleErrorReason(event.Failure.Body, "TOS_VIOLATION") {
+		if isGoogleTOSViolation(event.Failure.Body) {
 			tosIndex = index
 		}
 		tripped, err := r.tripPool(ctx, "403", tosIndex)
-		if tripped || err != nil {
+		if tripped {
 			return err
 		}
 		if tosIndex != "" {
-			return r.disableTOS(ctx, tosIndex)
+			return errors.Join(err, r.disableTOS(ctx, tosIndex))
+		}
+		if err != nil {
+			return err
 		}
 		trigger = "HTTP403"
 	default:

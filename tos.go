@@ -1,12 +1,80 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 )
+
+// Unlike a quota exemption, any explicit TOS detail is enough to deny enablement.
+func isGoogleTOSViolation(body string) bool {
+	raw := json.RawMessage(body)
+	if !json.Valid(raw) {
+		return false
+	}
+	containsDetails := func(raw json.RawMessage) bool {
+		var details []json.RawMessage
+		if json.Unmarshal(raw, &details) != nil {
+			return false
+		}
+		for _, item := range details {
+			var errorInfo, tos bool
+			eachJSONField(item, func(key string, value json.RawMessage) bool {
+				var s string
+				if json.Unmarshal(value, &s) == nil {
+					errorInfo = errorInfo || (key == "@type" && s == "type.googleapis.com/google.rpc.ErrorInfo")
+					tos = tos || (key == "reason" && s == "TOS_VIOLATION")
+				}
+				return errorInfo && tos
+			})
+			if errorInfo && tos {
+				return true
+			}
+		}
+		return false
+	}
+	return eachJSONField(raw, func(key string, value json.RawMessage) bool {
+		switch key {
+		case "details":
+			return containsDetails(value)
+		case "error":
+			return eachJSONField(value, func(k string, v json.RawMessage) bool {
+				return k == "details" && containsDetails(v)
+			})
+		}
+		return false
+	})
+}
+
+// Iterate rather than unmarshal into a map: repeated keys cannot hide an
+// earlier definitive TOS marker. This parser grants no quota exemptions.
+func eachJSONField(raw json.RawMessage, match func(string, json.RawMessage) bool) bool {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return false
+	}
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return false
+		}
+		var value json.RawMessage
+		if err := d.Decode(&value); err != nil {
+			return false
+		}
+		if match(key.(string), value) {
+			return true
+		}
+	}
+	return false
+}
+
+func nativeTOSStatus(message string) bool {
+	return strings.EqualFold(strings.TrimSpace(message), "tos_violation")
+}
 
 // Native CPA persists disabled_reason even when the appeal metadata is absent.
 // Availability and cooldown bits alone are not a terminal TOS verdict.
@@ -15,7 +83,7 @@ func nativeTOSForbidden(root map[string]any) bool {
 		value, _ := root[key].(string)
 		return strings.TrimSpace(value)
 	}
-	return strings.EqualFold(text("disabled_reason"), "TOS_VIOLATION") ||
+	return nativeTOSStatus(text("disabled_reason")) || nativeTOSStatus(text("status_message")) ||
 		root["tos_violation"] == true || strings.EqualFold(text("tos_violation"), "true") ||
 		(root["disabled"] == true && (text("tos_appeal_url") != "" || text("tos_appeal_url_text") != ""))
 }
@@ -49,16 +117,33 @@ func (r *runtime) recordTOSLocked(index string) bool {
 	return changed
 }
 
-func (r *runtime) mergeTOS(index string, root map[string]any) (bool, error) {
+func (r *runtime) mergeTOS(index string, marked bool) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.state.TOSForbidden[index].IsZero() && !nativeTOSForbidden(root) {
+	if r.state.TOSForbidden[index].IsZero() && !marked {
 		return false, nil
 	}
 	if r.recordTOSLocked(index) {
 		return true, r.store.save(r.state)
 	}
 	return true, nil
+}
+
+// A runtime marker may precede or outlive the physical host file write.
+func (r *runtime) mergeCurrentTOS(ctx context.Context, index string, root map[string]any) (bool, error) {
+	if forbidden, err := r.mergeTOS(index, nativeTOSForbidden(root)); forbidden || err != nil {
+		return forbidden, err
+	}
+	files, err := r.host.listAuth(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, file := range files {
+		if file.AuthIndex == index && providerOf(file) == "antigravity" && nativeTOSStatus(file.StatusMessage) {
+			return r.mergeTOS(index, true)
+		}
+	}
+	return false, nil
 }
 
 // A concurrent event can mark a credential after a plan cloned the quota map.
@@ -77,6 +162,14 @@ func (r *runtime) disableTOS(ctx context.Context, index string) error {
 	}
 	r.commitMu.Lock()
 	defer r.commitMu.Unlock()
+	return r.writeNativeTOS(ctx, index)
+}
+
+// Called under commitMu. Also used when the persisted TOS ledger could not
+// be updated—the file must no longer carry an old pause UUID.
+func (r *runtime) writeNativeTOS(ctx context.Context, index string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	doc, err := r.host.getAuth(ctx, index)
 	if err != nil {
 		return err
@@ -88,8 +181,15 @@ func (r *runtime) disableTOS(ctx context.Context, index string) error {
 		(root["type"] != nil && root["type"] != "antigravity") {
 		return fmt.Errorf("invalid TOS credential document for %s", index)
 	}
-	if root["disabled"] == true && nativeTOSForbidden(root) {
-		return nil // Preserve the host's terminal state unchanged.
+	changed := root["disabled"] != true || root["disabled_reason"] != "TOS_VIOLATION" || root["priority"] != float64(-1)
+	for _, key := range []string{"cpa_pause_id", "cpa_pause_restored", "credential_tier_router"} {
+		if _, exists := root[key]; exists {
+			delete(root, key)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
 	}
 	root["disabled"], root["priority"], root["disabled_reason"] = true, -1, "TOS_VIOLATION"
 	updated, err := json.Marshal(root)

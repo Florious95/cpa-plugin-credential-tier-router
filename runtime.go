@@ -525,7 +525,10 @@ func (r *runtime) applyPlanWithPoolLock(ctx context.Context, files []authFile, r
 			return fmt.Errorf("credential %s document is not a JSON object", credential.AuthIndex)
 		}
 		if providerOf(file) == "antigravity" {
-			forbidden, err := r.mergeTOS(credential.AuthIndex, root)
+			forbidden, err := r.mergeTOS(credential.AuthIndex, nativeTOSForbidden(root) || nativeTOSStatus(file.StatusMessage))
+			if err == nil && !forbidden && !credential.ProposedDisabled {
+				forbidden, err = r.mergeCurrentTOS(ctx, credential.AuthIndex, root)
+			}
 			if err != nil {
 				return err
 			}

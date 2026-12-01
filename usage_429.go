@@ -11,6 +11,7 @@ import (
 )
 
 var errPool429Changed = errors.New("AG全池熔断状态已变化，请刷新后重新确认人工恢复")
+var errPoolInventoryNotReady = errors.New("AG凭据清单未就绪，缺少 auth_index；保留原熔断快照")
 
 func (r *runtime) poolLocked429() bool {
 	r.mu.Lock()
@@ -93,8 +94,14 @@ func (r *runtime) tripPool(ctx context.Context, reason, tosIndex string) (bool, 
 	}
 	r.mu.Unlock()
 	changed, err := r.pauseAllAntigravityCredentials(ctx)
+	var nativeErr error
+	// A failed ledger write needs a native terminal marker, but a known
+	// incomplete inventory fences all auth writes during this pool trip.
+	if tosErr != nil && tosIndex != "" && !errors.Is(err, errPoolInventoryNotReady) {
+		nativeErr = r.writeNativeTOS(ctx, tosIndex)
+	}
 	errorsCount := 0
-	if err != nil {
+	if err != nil || tosErr != nil || nativeErr != nil {
 		errorsCount = 1
 	}
 	r.recordHistory(reason+"全池熔断", changed, errorsCount, "Antigravity全池已锁定，不会自动恢复；需人工解除")
@@ -106,7 +113,7 @@ func (r *runtime) tripPool(ctx context.Context, reason, tosIndex string) (bool, 
 	}
 	r.latest = plan{}
 	r.mu.Unlock()
-	return true, errors.Join(tosErr, err, saveErr)
+	return true, errors.Join(tosErr, nativeErr, err, saveErr)
 }
 
 // Caller holds commitMu. This is durable intent plus per-file projection, not a
@@ -115,6 +122,11 @@ func (r *runtime) pauseAllAntigravityCredentials(ctx context.Context) (int, erro
 	files, listErr := r.host.listAuth(ctx)
 	if listErr != nil {
 		return 0, listErr // No inventory means no original-policy snapshot yet.
+	}
+	for _, file := range files {
+		if providerOf(file) == "antigravity" && strings.TrimSpace(file.AuthIndex) == "" {
+			return 0, errPoolInventoryNotReady
+		}
 	}
 	r.mu.Lock()
 	initial := r.state.Pool429Before == nil
@@ -153,7 +165,7 @@ func (r *runtime) pauseAllAntigravityCredentials(ctx context.Context) (int, erro
 				err = errors.New("AG认证文档不是JSON对象")
 			}
 			if err == nil {
-				_, err = r.mergeTOS(file.AuthIndex, root)
+				_, err = r.mergeTOS(file.AuthIndex, nativeTOSForbidden(root) || nativeTOSStatus(file.StatusMessage))
 			}
 			if err == nil {
 				if root["disabled"] == true && root["priority"] == float64(-1) {
@@ -369,7 +381,7 @@ func (r *runtime) clearRestoredPauseIDs(ctx context.Context, ids map[string]stri
 			root["disabled"] != false || root["cpa_pause_id"] != id || root["cpa_pause_restored"] != true {
 			continue
 		}
-		if forbidden, err := r.mergeTOS(index, root); forbidden || err != nil || r.poolLocked429() {
+		if forbidden, err := r.mergeCurrentTOS(ctx, index, root); forbidden || err != nil || r.poolLocked429() {
 			continue
 		}
 		delete(root, "cpa_pause_id")
