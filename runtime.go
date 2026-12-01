@@ -381,6 +381,9 @@ func (r *runtime) run(ctx context.Context, apply bool, trigger string) (plan, er
 	if err != nil {
 		return plan{}, err
 	}
+	if err := validateAGInventory(files); err != nil {
+		return plan{}, err
+	}
 	r.mu.Lock()
 	cfg := r.state.Settings
 	cache := cloneQuota(r.state.Quota)

@@ -11,7 +11,7 @@ import (
 )
 
 var errPool429Changed = errors.New("AG全池熔断状态已变化，请刷新后重新确认人工恢复")
-var errPoolInventoryNotReady = errors.New("AG凭据清单未就绪，缺少 auth_index；保留原熔断快照")
+var errPoolInventoryNotReady = errors.New("AG凭据清单未就绪，缺少 auth_index；保留原状态")
 
 func (r *runtime) poolLocked429() bool {
 	r.mu.Lock()
@@ -123,10 +123,8 @@ func (r *runtime) pauseAllAntigravityCredentials(ctx context.Context) (int, erro
 	if listErr != nil {
 		return 0, listErr // No inventory means no original-policy snapshot yet.
 	}
-	for _, file := range files {
-		if providerOf(file) == "antigravity" && strings.TrimSpace(file.AuthIndex) == "" {
-			return 0, errPoolInventoryNotReady
-		}
+	if err := validateAGInventory(files); err != nil {
+		return 0, err
 	}
 	r.mu.Lock()
 	initial := r.state.Pool429Before == nil

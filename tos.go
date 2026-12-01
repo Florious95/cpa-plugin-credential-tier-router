@@ -120,8 +120,8 @@ func (r *runtime) recordTOSLocked(index string) bool {
 
 var errTOSProtection = errors.New("terminal TOS protection")
 
-// Caller holds commitMu. Keep the native marker and UUID revocation even when
-// the plugin ledger cannot be persisted: restart must not revive an old lease.
+// Caller holds commitMu. Mirror terminal observations not already durable in
+// the native file, even when the plugin ledger cannot be persisted.
 func (r *runtime) mergeTOS(ctx context.Context, index string, marked bool) (bool, error) {
 	r.mu.Lock()
 	if r.state.TOSForbidden[index].IsZero() && !marked {
@@ -136,7 +136,7 @@ func (r *runtime) mergeTOS(ctx context.Context, index string, marked bool) (bool
 		}
 	}
 	r.mu.Unlock()
-	if err := errors.Join(ledgerErr, r.writeNativeTOS(ctx, index)); err != nil {
+	if err := errors.Join(ledgerErr, r.projectNativeTOS(ctx, index, true)); err != nil {
 		return true, errors.Join(errTOSProtection, err)
 	}
 	return true, nil
@@ -178,9 +178,13 @@ func (r *runtime) disableTOS(ctx context.Context, index string) error {
 	return r.writeNativeTOS(ctx, index)
 }
 
-// Called under commitMu. Also used when the persisted TOS ledger could not
-// be updated—the file must no longer carry an old pause UUID.
+// The explicit usage-event path also clears any old UUID on a terminal file.
 func (r *runtime) writeNativeTOS(ctx context.Context, index string) error {
+	return r.projectNativeTOS(ctx, index, false)
+}
+
+// Called under commitMu. Observations leave already terminal host files alone.
+func (r *runtime) projectNativeTOS(ctx context.Context, index string, preserveNative bool) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	doc, err := r.host.getAuth(ctx, index)
@@ -193,6 +197,9 @@ func (r *runtime) writeNativeTOS(ctx context.Context, index string) error {
 		(doc.AuthIndex != "" && doc.AuthIndex != index) ||
 		(root["type"] != nil && root["type"] != "antigravity") {
 		return fmt.Errorf("invalid TOS credential document for %s", index)
+	}
+	if preserveNative && root["disabled"] == true && nativeTOSForbidden(root) {
+		return nil // The persisted host marker already vetoes every old UUID after restart.
 	}
 	changed := root["disabled"] != true || root["disabled_reason"] != "TOS_VIOLATION" || root["priority"] != float64(-1)
 	for _, key := range []string{"cpa_pause_id", "cpa_pause_restored", "credential_tier_router"} {

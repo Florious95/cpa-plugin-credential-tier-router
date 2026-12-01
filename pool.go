@@ -305,14 +305,17 @@ func (r *runtime) commitPoolTransition(ctx context.Context, observations map[str
 	if r.loadErr != nil {
 		return plan{}, fmt.Errorf("load state: %w", r.loadErr)
 	}
+	files, err := r.host.listAuth(ctx)
+	if err != nil {
+		return plan{}, err
+	}
+	if err := validateAGInventory(files); err != nil {
+		return plan{}, err // Do not recover pending intents or persist an incomplete view.
+	}
 	if apply {
 		if err := r.recoverRestPauseIntents(ctx); err != nil {
 			return plan{}, err
 		}
-	}
-	files, err := r.host.listAuth(ctx)
-	if err != nil {
-		return plan{}, err
 	}
 	r.mu.Lock()
 	cfg := normalizeSettings(r.state.Settings)

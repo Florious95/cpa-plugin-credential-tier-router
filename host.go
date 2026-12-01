@@ -201,6 +201,16 @@ func providerOf(file authFile) string {
 	}
 }
 
+// A nonempty but unindexed AG inventory is not proof of credential removal.
+func validateAGInventory(files []authFile) error {
+	for _, file := range files {
+		if providerOf(file) == "antigravity" && strings.TrimSpace(file.AuthIndex) == "" {
+			return errPoolInventoryNotReady
+		}
+	}
+	return nil
+}
+
 func managedAuthFile(file authFile) bool {
 	name := strings.TrimSpace(file.Name)
 	if name == "" || filepath.Base(name) != name || strings.ContainsAny(name, `/\\`) || !strings.HasSuffix(strings.ToLower(name), ".json") {

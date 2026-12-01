@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"testing"
+	"time"
 )
 
 func TestObservedNativeTOSPermanentlyRevokesOldLease(t *testing.T) {
@@ -66,6 +68,45 @@ func TestObservedNativeTOSPermanentlyRevokesOldLease(t *testing.T) {
 			}
 			if err != nil || !h.files[id].Disabled || restarted.state.Quota[id].NeedsUnpause || len(restarted.state.PendingRestPauses) != 0 {
 				t.Fatalf("old lease was restored after restart: %v", err)
+			}
+		})
+	}
+}
+
+func TestObservedAlreadyNativeTOSPreservesHostBytes(t *testing.T) {
+	for _, path := range []string{"phase2", "ttl", "pending", "cleanup"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := context.Background()
+			r, h := newPool429Fixture(t)
+			id := "fixture-ag-00"
+			seedExpiredIntent(r, h, id, `,"disabled_reason":"TOS_VIOLATION","preserved":"keep"`)
+			if path != "pending" {
+				r.state.PendingRestPauses = nil
+			}
+			if path == "phase2" {
+				future := time.Now().Add(time.Hour)
+				q := r.state.Quota[id]
+				q.RestUntil = &future
+				r.state.Quota[id] = q
+			}
+			before := append([]byte(nil), h.docs[id]...)
+			writes := 0
+			h.onSave = func(bool) { writes++ }
+			var err error
+			if path == "cleanup" {
+				r.commitMu.Lock()
+				err = r.clearRestoredPauseIDs(ctx, map[string]string{id: "old-id"})
+				r.commitMu.Unlock()
+			} else {
+				err = r.scheduledInspection(ctx, false)
+			}
+			if err != nil || writes != 0 || !bytes.Equal(before, h.docs[id]) {
+				t.Fatalf("already terminal host file was changed: writes=%d error=%v", writes, err)
+			}
+			stored, err := r.store.load()
+			q := stored.Quota[id]
+			if err != nil || stored.TOSForbidden[id].IsZero() || q.ManagedRest || q.NeedsUnpause || q.PauseID != "" || q.RestUntil != nil || len(stored.PendingRestPauses) != 0 {
+				t.Fatalf("already terminal file kept ledger rights: %+v, %v", q, err)
 			}
 		})
 	}
