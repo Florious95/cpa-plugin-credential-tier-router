@@ -23,7 +23,7 @@ func newHTTP403HubRuntime(t *testing.T) (*runtime, *http403HubHost) {
 		document: json.RawMessage(`{"type":"antigravity","priority":400,"disabled":false,"preserved":"keep"}`),
 	}
 	cfg := defaultSettings()
-	cfg.AutoApply, cfg.ActivePoolSize = false, 0
+	cfg.AutoApply, cfg.ActivePoolSize, cfg.PoolLock403Enabled = false, 0, false // Exercise the legacy opt-out path.
 	return &runtime{host: h, store: stateStore{path: filepath.Join(t.TempDir(), "state.json")}, state: persistedState{Settings: cfg, Quota: map[string]quotaSnapshot{}}}, h
 }
 
@@ -107,7 +107,7 @@ func TestFixHTTP403BreakerScope(t *testing.T) {
 	}{
 		{"empty403", "antigravity", "", 403, true, true},
 		{"normalized403", " Antigravity ", "VALIDATION_REQUIRED", 403, true, true},
-		{"tos403", "antigravity", "TOS_VIOLATION", 403, true, true},
+		{"unstructuredTOS403", "antigravity", "TOS_VIOLATION", 403, true, true},
 		{"geo400", "antigravity", "FAILED_PRECONDITION User location is not supported for the API use.", 400, true, true},
 		{"other400", "antigravity", "bad request", 400, true, false},
 		{"otherProvider", "codex", "", 403, true, false},

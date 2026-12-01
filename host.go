@@ -29,6 +29,7 @@ type authFile struct {
 	Email               string `json:"email,omitempty"`
 	RestPauseMarker     string `json:"-"`
 	RestPauseReadFailed bool   `json:"-"`
+	TOSForbidden        bool   `json:"-"`
 }
 
 type authDocument struct {

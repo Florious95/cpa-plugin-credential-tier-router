@@ -45,6 +45,9 @@ func (r *runtime) prepareRestProjection(ctx context.Context, index string, statu
 	if kind, ok := root["type"]; ok && kind != "antigravity" {
 		return nil, fmt.Errorf("credential %s is not Antigravity", index)
 	}
+	if forbidden, err := r.mergeTOS(index, root); forbidden || err != nil {
+		return nil, err
+	}
 	if flag, present := root["disabled"]; present {
 		disabled, ok := flag.(bool)
 		if !ok {
@@ -87,26 +90,33 @@ func ownsRestDisable(root map[string]any, expected string) bool {
 	return expected != "" && root["cpa_pause_id"] == expected && root["cpa_pause_restored"] != true
 }
 
-func (r *runtime) readRestPauseMarkers(ctx context.Context, files []authFile, cache map[string]quotaSnapshot, verifyAll bool) {
+func (r *runtime) readRestPauseMarkers(ctx context.Context, files []authFile, cache map[string]quotaSnapshot) {
 	for i := range files {
 		f := &files[i]
 		f.RestPauseMarker, f.RestPauseReadFailed = "", false
 		q := cache[f.AuthIndex]
 		needsMarker := f.Disabled && q.NeedsUnpause && q.ManagedRest && q.RestUntil != nil
-		if providerOf(*f) != "antigravity" || !managedAuthFile(*f) || (!verifyAll && !needsMarker) {
+		if providerOf(*f) != "antigravity" || !managedAuthFile(*f) || f.AuthIndex == "" {
 			continue
 		}
 		doc, err := r.host.getAuth(ctx, f.AuthIndex)
-		var root map[string]json.RawMessage
+		var root map[string]any
 		if err != nil || (doc.AuthIndex != "" && doc.AuthIndex != f.AuthIndex) ||
 			strings.TrimSpace(doc.Name) != strings.TrimSpace(f.Name) || json.Unmarshal(doc.JSON, &root) != nil || root == nil {
 			f.RestPauseReadFailed = true
 			continue // Leave this credential and its rest untouched; service the other accounts.
 		}
-		var marker string
-		var released bool
-		_ = json.Unmarshal(root["cpa_pause_restored"], &released)
-		if needsMarker && !released && json.Unmarshal(root["cpa_pause_id"], &marker) == nil && marker != "" && marker == q.PauseID {
+		forbidden, err := r.mergeTOS(f.AuthIndex, root)
+		if err != nil {
+			f.RestPauseReadFailed = true
+			continue
+		}
+		if forbidden {
+			f.TOSForbidden, cache[f.AuthIndex] = true, dropRest(q)
+			continue
+		}
+		marker, _ := root["cpa_pause_id"].(string)
+		if needsMarker && root["cpa_pause_restored"] != true && marker != "" && marker == q.PauseID {
 			f.RestPauseMarker = marker
 		}
 	}
@@ -126,6 +136,9 @@ func (r *runtime) commitGeoRest(index string, intent restPauseIntent) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	oldQuota, oldPending := r.state.Quota, r.state.PendingRestPauses
+	if !r.state.TOSForbidden[index].IsZero() {
+		return fmt.Errorf("TOS credential %s cannot acquire managed rest", index)
+	}
 	if oldPending[index] != intent {
 		return fmt.Errorf("pending rest intent changed for %s", index)
 	}
@@ -154,6 +167,9 @@ func (r *runtime) rollbackRestProjection(ctx context.Context, index string, proj
 	if strings.TrimSpace(current.Name) != projection.name || (current.AuthIndex != "" && current.AuthIndex != index) ||
 		!sameRestDocument(current.JSON, projection.paused) {
 		return fmt.Errorf("credential %s changed; rest rollback refused", index)
+	}
+	if forbidden, err := r.mergeTOS(index, nil); forbidden || err != nil {
+		return err // Never replay a pre-TOS enabled document.
 	}
 	if err := r.host.saveAuth(ctx, projection.name, projection.original); err != nil {
 		return fmt.Errorf("restore credential %s after rest ledger failure: %w", index, err)
@@ -218,6 +234,18 @@ func (r *runtime) handleUsage(ctx context.Context, raw []byte) error {
 		}
 		trigger, restDuration = "额度429", 16*time.Hour
 	case 403:
+		index := firstText(event.AuthIndex, event.AuthID)
+		var tosIndex string
+		if isGoogleErrorReason(event.Failure.Body, "TOS_VIOLATION") {
+			tosIndex = index
+		}
+		tripped, err := r.tripPool(ctx, "403", tosIndex)
+		if tripped || err != nil {
+			return err
+		}
+		if tosIndex != "" {
+			return r.disableTOS(ctx, tosIndex)
+		}
 		trigger = "HTTP403"
 	default:
 		if !isAntigravityGeo400(event) {

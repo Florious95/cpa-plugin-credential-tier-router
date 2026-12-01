@@ -15,6 +15,18 @@ func (r *runtime) applyRestPause(ctx context.Context, index string, projection *
 	if err := r.writeRestPauseIntent(index, intent); err != nil {
 		return err
 	}
+	current, err := r.host.getAuth(ctx, index)
+	var root map[string]any
+	if err != nil || (current.AuthIndex != "" && current.AuthIndex != index) ||
+		strings.TrimSpace(current.Name) != projection.name || json.Unmarshal(current.JSON, &root) != nil || root == nil {
+		return errors.Join(fmt.Errorf("cannot recheck rest credential %s", index), err, r.writeRestPauseIntent(index, restPauseIntent{}))
+	}
+	if forbidden, err := r.mergeTOS(index, root); forbidden || err != nil {
+		return errors.Join(fmt.Errorf("TOS credential %s cannot acquire managed rest", index), err)
+	}
+	if !sameRestDocument(current.JSON, projection.original) {
+		return errors.Join(fmt.Errorf("credential %s changed before rest write", index), r.writeRestPauseIntent(index, restPauseIntent{}))
+	}
 	if err := r.host.saveAuth(ctx, projection.name, projection.paused); err != nil {
 		verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
@@ -35,6 +47,9 @@ func (r *runtime) applyRestPause(ctx context.Context, index string, projection *
 func (r *runtime) writeRestPauseIntent(index string, intent restPauseIntent) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if intent.PauseID != "" && !r.state.TOSForbidden[index].IsZero() {
+		return fmt.Errorf("TOS credential %s cannot acquire a pause intent", index)
+	}
 	old := r.state.PendingRestPauses
 	next := maps.Clone(old)
 	if intent.PauseID == "" {
@@ -79,6 +94,9 @@ func (r *runtime) recoverRestPauseIntent(ctx context.Context, index string) (boo
 	provider, _ := root["provider"].(string)
 	if kind := firstText(credentialType, provider); kind != "" && !strings.EqualFold(kind, "antigravity") {
 		return false, r.writeRestPauseIntent(index, restPauseIntent{})
+	}
+	if forbidden, err := r.mergeTOS(index, root); forbidden || err != nil {
+		return false, err
 	}
 	if root["disabled"] != true || root["priority"] != float64(-1) || !ownsRestDisable(root, intent.PauseID) {
 		return false, r.writeRestPauseIntent(index, restPauseIntent{})

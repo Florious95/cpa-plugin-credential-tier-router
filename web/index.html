@@ -25,6 +25,11 @@
           <input id="poolLock429Enabled" type="checkbox" role="switch" checked disabled>
           <span class="switch" aria-hidden="true"></span>
         </label>
+        <label class="switch-field" title="自动保存；关闭只跳过后续403全池熔断，已锁定仍须人工恢复">
+          <span>403 全池熔断保护</span>
+          <input id="poolLock403Enabled" type="checkbox" role="switch" checked disabled>
+          <span class="switch" aria-hidden="true"></span>
+        </label>
         <button class="button secondary" id="refreshButton" type="button">刷新额度</button>
       </div>
     </header>
@@ -38,7 +43,7 @@
     </section>
 
     <section class="connection-notice panel" id="poolLockNotice" hidden role="alert">
-      <div><strong>Antigravity 全池 429 熔断</strong><p>所有 AG 调用已锁定，不会自动恢复。请先排查敏感内容或配额，再人工解除；原停用与普通休眠保留。</p></div>
+      <div><strong id="poolLockTitle">Antigravity 全池熔断</strong><p>所有 AG 调用已锁定，不会自动恢复。请先排查上游拒绝原因，再人工解除；原停用、TOS 禁启与普通休眠保留。</p></div>
       <button class="button secondary" id="restorePoolButton" type="button">人工解除全池熔断</button>
     </section>
 

@@ -77,13 +77,13 @@ func TestPool429ProtectionSwitchLifecycle(t *testing.T) {
 	if r.poolLocked429() {
 		t.Fatal("debug mode did not survive manual restore")
 	}
-	// The switch controls only429, not ordinary403's existing timed lifecycle.
+	// Disabling 429 leaves the separate default-on 403 trigger intact.
 	r.state.Settings.ActivePoolSize = 0
 	if err := r.handleUsage(context.Background(), []byte(`{"Provider":"antigravity","AuthIndex":"fixture-ag-00","Failed":true,"Failure":{"StatusCode":403}}`)); err != nil {
 		t.Fatal(err)
 	}
-	if r.poolLocked429() || !r.state.Quota["fixture-ag-00"].ManagedRest || !h.files["fixture-ag-00"].Disabled {
-		t.Fatal("debug mode altered ordinary403 protection")
+	if !r.poolLocked429() || r.state.PoolLockReason != "403" || r.state.Quota["fixture-ag-00"].ManagedRest || !h.files["fixture-ag-00"].Disabled {
+		t.Fatal("429 debug mode altered the independent 403 pool trigger")
 	}
 }
 

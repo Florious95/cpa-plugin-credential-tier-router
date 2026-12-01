@@ -8,6 +8,10 @@ import (
 // Only an unambiguous Google ErrorInfo qualifies. Unknown payloads retain the
 // full-pool breaker; never classify via message text or permissive JSON fields.
 func isGoogleQuotaExhausted(body string) bool {
+	return isGoogleErrorReason(body, "QUOTA_EXHAUSTED")
+}
+
+func isGoogleErrorReason(body, expected string) bool {
 	dec := json.NewDecoder(strings.NewReader(body))
 	dec.UseNumber()
 	if !uniqueQuotaJSON(dec, 0) {
@@ -39,7 +43,7 @@ func isGoogleQuotaExhausted(body string) bool {
 		if kind != "type.googleapis.com/google.rpc.ErrorInfo" {
 			continue
 		}
-		if found || json.Unmarshal(d["reason"], &reason) != nil || reason != "QUOTA_EXHAUSTED" {
+		if found || json.Unmarshal(d["reason"], &reason) != nil || reason != expected {
 			return false
 		}
 		found = true

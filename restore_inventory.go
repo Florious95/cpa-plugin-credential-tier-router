@@ -29,8 +29,18 @@ func (r *runtime) verifyRestoreInventory(ctx context.Context, before map[string]
 		if managedAuthFile(file) {
 			checked[file.AuthIndex] = true
 		}
-		if !file.Disabled && (!managedAuthFile(file) || !allowed[file.AuthIndex]) {
-			return fmt.Errorf("enabled AG credential outside the completed restore; pool remains locked (index %q)", file.AuthIndex)
+		if !file.Disabled {
+			if !managedAuthFile(file) || !allowed[file.AuthIndex] {
+				return fmt.Errorf("enabled AG credential outside the completed restore; pool remains locked (index %q)", file.AuthIndex)
+			}
+			doc, err := r.host.getAuth(ctx, file.AuthIndex)
+			var root map[string]any
+			if err != nil || (doc.AuthIndex != "" && doc.AuthIndex != file.AuthIndex) || json.Unmarshal(doc.JSON, &root) != nil || root == nil {
+				return fmt.Errorf("cannot verify enabled credential %s before unlock", file.AuthIndex)
+			}
+			if forbidden, err := r.mergeTOS(file.AuthIndex, root); forbidden || err != nil {
+				return fmt.Errorf("TOS credential %s became enabled; pool remains locked", file.AuthIndex)
+			}
 		}
 	}
 	for index := range before {
@@ -91,7 +101,7 @@ func verifyRestoreDisk(files []authFile, before map[string]pool429Policy, allowe
 			provider, _ := raw["provider"].(string)
 			disabled, _ := raw["disabled"].(bool)
 			isAG := strings.EqualFold(strings.TrimSpace(kind), "antigravity") || strings.EqualFold(strings.TrimSpace(provider), "antigravity")
-			if isAG && !disabled && !allowedPaths[path] {
+			if isAG && !disabled && (!allowedPaths[path] || nativeTOSForbidden(raw)) {
 				return fmt.Errorf("enabled AG file was not restored; pool remains locked")
 			}
 			delete(requiredPaths, path)

@@ -35,6 +35,9 @@ func (s stateStore) load() (persistedState, error) {
 			state.Settings.Geo400RestHours = defaults.Geo400RestHours
 		}
 	}
+	if state.PoolLocked429 && state.PoolLockReason == "" {
+		state.PoolLockReason = "429" // All pre-v0.4.11 pool locks were 429.
+	}
 	if state.Quota == nil {
 		state.Quota = map[string]quotaSnapshot{}
 	}

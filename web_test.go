@@ -46,7 +46,7 @@ func TestPreviewRefreshesNextProbeMetadata(t *testing.T) {
 	app := readWebAssetForTest(t, "web/app.js")
 	for _, snippet := range []string{
 		"current.plan=await api('/preview',{method:'POST'});var refreshed=await api('/state')",
-		"current.next_probe_at=refreshed.next_probe_at",
+		"syncPoolState(refreshed)",
 	} {
 		if !strings.Contains(app, snippet) {
 			t.Errorf("preview path missing refreshed scheduler metadata marker %q", snippet)

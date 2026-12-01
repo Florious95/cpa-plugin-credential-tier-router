@@ -32,9 +32,10 @@ type runtime struct {
 	nextProbe *time.Time
 	geoNow    func() time.Time
 
-	closed          bool
-	pool429Pending  bool
-	pool429Revision uint64
+	closed            bool
+	pool429Pending    bool
+	poolPendingReason string
+	pool429Revision   uint64
 }
 
 func newRuntime(host hostAPI) *runtime {
@@ -298,7 +299,7 @@ func (r *runtime) dashboard(ctx context.Context) (dashboardState, error) {
 	history := append([]historyEntry(nil), r.state.History...)
 	next := r.nextProbe
 	locked := r.state.PoolLocked429 || r.pool429Pending
-	since, generation := r.state.Pool429Since, r.state.Pool429Generation
+	since, generation, reason := r.state.Pool429Since, r.state.Pool429Generation, firstText(r.state.PoolLockReason, r.poolPendingReason)
 	r.mu.Unlock()
 	if locked || len(latest.Credentials) == 0 {
 		var err error
@@ -311,7 +312,7 @@ func (r *runtime) dashboard(ctx context.Context) (dashboardState, error) {
 	if locked {
 		status = "pool_locked_429"
 	}
-	return dashboardState{PoolLocked429: locked, Pool429Since: since, Pool429Generation: generation, PluginStatus: status, Settings: cfg, Plan: latest, History: history, NextProbeAt: next}, nil
+	return dashboardState{PoolLockReason: reason, PoolLocked429: locked, Pool429Since: since, Pool429Generation: generation, PluginStatus: status, Settings: cfg, Plan: latest, History: history, NextProbeAt: next}, nil
 }
 
 func (r *runtime) inspect(ctx context.Context) (plan, error) {
@@ -523,6 +524,15 @@ func (r *runtime) applyPlanWithPoolLock(ctx context.Context, files []authFile, r
 		if root == nil {
 			return fmt.Errorf("credential %s document is not a JSON object", credential.AuthIndex)
 		}
+		if providerOf(file) == "antigravity" {
+			forbidden, err := r.mergeTOS(credential.AuthIndex, root)
+			if err != nil {
+				return err
+			}
+			if forbidden && !credential.ProposedDisabled {
+				return fmt.Errorf("TOS credential %s cannot be enabled; replan required", credential.AuthIndex)
+			}
+		}
 		currentDisabled, isBoolean := root["disabled"].(bool)
 		if root["disabled"] != nil && !isBoolean {
 			return fmt.Errorf("credential %s disabled field is not boolean", credential.AuthIndex)
@@ -564,6 +574,15 @@ func (r *runtime) applyPlanWithPoolLock(ctx context.Context, files []authFile, r
 				return err
 			}
 		}
+		if providerOf(file) == "antigravity" && !credential.ProposedDisabled {
+			r.mu.Lock()
+			pending := r.pool429Pending
+			forbidden := !r.state.TOSForbidden[credential.AuthIndex].IsZero()
+			r.mu.Unlock()
+			if pending || forbidden {
+				return errPool429Changed
+			}
+		}
 		if err := r.host.saveAuth(ctx, firstText(document.Name, file.Name), updated); err != nil {
 			return err
 		}
@@ -603,8 +622,8 @@ func (r *runtime) updateSettings(next settings) error {
 	r.mu.Lock()
 	previous := r.state.Settings
 	policy := next
-	policy.PoolLock429Enabled = previous.PoolLock429Enabled
-	protectionOnly := previous.PoolLock429Enabled != next.PoolLock429Enabled && reflect.DeepEqual(previous, policy)
+	policy.PoolLock429Enabled, policy.PoolLock403Enabled = previous.PoolLock429Enabled, previous.PoolLock403Enabled
+	protectionOnly := (previous.PoolLock429Enabled != next.PoolLock429Enabled || previous.PoolLock403Enabled != next.PoolLock403Enabled) && reflect.DeepEqual(previous, policy)
 	r.state.Settings = next
 	err := r.store.save(r.state)
 	if err != nil {
