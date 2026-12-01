@@ -61,14 +61,16 @@ const (
 )
 
 type quotaSnapshot struct {
-	Remaining   *int        `json:"remaining,omitempty"`
-	ResetAt     *time.Time  `json:"reset_at,omitempty"`
-	RestUntil   *time.Time  `json:"rest_until,omitempty"`
-	ManagedRest bool        `json:"managed_rest,omitempty"`
-	ObservedAt  time.Time   `json:"observed_at"`
-	Status      quotaStatus `json:"status"`
-	FailCount   int         `json:"fail_count,omitempty"`
-	LastError   string      `json:"last_error,omitempty"`
+	Remaining    *int        `json:"remaining,omitempty"`
+	ResetAt      *time.Time  `json:"reset_at,omitempty"`
+	RestUntil    *time.Time  `json:"rest_until,omitempty"`
+	ManagedRest  bool        `json:"managed_rest,omitempty"`
+	NeedsUnpause bool        `json:"needs_unpause,omitempty"`
+	PauseID      string      `json:"pause_id,omitempty"`
+	ObservedAt   time.Time   `json:"observed_at"`
+	Status       quotaStatus `json:"status"`
+	FailCount    int         `json:"fail_count,omitempty"`
+	LastError    string      `json:"last_error,omitempty"`
 }
 
 type credentialState struct {
@@ -113,7 +115,17 @@ type pool429Policy struct {
 	Priority int  `json:"priority"`
 }
 
+type restPauseIntent struct {
+	PauseID string    `json:"pause_id"`
+	Until   time.Time `json:"rest_until"`
+	At      time.Time `json:"at"`
+}
+
 type persistedState struct {
+	PoolLockReason    string                     `json:"pool_lock_reason,omitempty"`
+	TOSForbidden      map[string]time.Time       `json:"tos_forbidden,omitempty"`
+	PendingRestPauses map[string]restPauseIntent `json:"pending_rest_pauses,omitempty"`
+	Pool429Restoring  bool                       `json:"pool_429_restoring,omitempty"`
 	PoolLocked429     bool                       `json:"pool_locked_429"`
 	Pool429Since      *time.Time                 `json:"pool_429_since,omitempty"`
 	Pool429Generation uint64                     `json:"pool_429_generation,omitempty"`
@@ -125,6 +137,7 @@ type persistedState struct {
 }
 
 type dashboardState struct {
+	PoolLockReason    string         `json:"pool_lock_reason,omitempty"`
 	PoolLocked429     bool           `json:"pool_locked_429"`
 	Pool429Since      *time.Time     `json:"pool_429_since,omitempty"`
 	Pool429Generation uint64         `json:"pool_429_generation,omitempty"`

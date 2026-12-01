@@ -36,7 +36,7 @@ func TestGeo400ManagedRestRecoveryAfterThreeHours(t *testing.T) {
 			authIndex: {
 				AuthIndex: authIndex,
 				Name:      filename,
-				JSON:      json.RawMessage(`{"email":"trentboultjfjf75@gmail.com","priority":-1,"disabled":true}`),
+				JSON:      json.RawMessage(`{"email":"trentboultjfjf75@gmail.com","priority":-1,"disabled":true,"cpa_pause_id":"` + fixturePauseID + `"}`),
 			},
 		},
 	}
@@ -46,10 +46,12 @@ func TestGeo400ManagedRestRecoveryAfterThreeHours(t *testing.T) {
 	r.state.Settings.ActivePoolSize = 1
 	r.state.Quota = map[string]quotaSnapshot{
 		authIndex: {
-			Status:      quotaUnknown,
-			RestUntil:   &restUntil,
-			ManagedRest: true,
-			ObservedAt:  startedAt,
+			Status:       quotaUnknown,
+			RestUntil:    &restUntil,
+			ManagedRest:  true,
+			NeedsUnpause: true,
+			PauseID:      fixturePauseID,
+			ObservedAt:   startedAt,
 		},
 	}
 

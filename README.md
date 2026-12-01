@@ -11,9 +11,10 @@ The embedded Management Center page uses named policies instead of numeric score
 - An Antigravity credential at 0% (or newly paused) records a durable rest deadline, defaulting to 16 hours; early upstream quota recovery does not release it.
 - A failed quota probe keeps the last known result until the configured consecutive-failure threshold is reached, while preserving an active rest deadline.
 - `active_pool_size` (default 4) manages persistent Primary workers per provider. Incumbents keep their seats even at 1% quota or during transient probe failures; strategies rank only reserves filling actual vacancies. Zero disables pool management.
-- Tiers and the hard-disable circuit breaker are independent: managed rest uses priority `-1`, while a matching regional400 or failed Antigravity403 also immediately writes `disabled=true` to break CPA affinity. The following inspection restores `disabled=false` while keeping priority `-1` until rest expires.
-- The usage plugin passively matches Antigravity HTTP400 region failures and all failed HTTP403 responses, resting only the affected credential for two hours by default. The plugin has no network-switching responsibility and never launches external commands.
-- **v0.4.9:** with `pool_lock_429_enabled` (default `true`), any failed Antigravity HTTP429 locks the entire AG pool indefinitely (`pool_locked_429=true`, every AG `disabled=true`/`priority=-1`). Only the explicit manual restore can unlock it; Codex credentials are not touched by the breaker/restore.
+- Managed rest uses priority `-1` plus an initial `disabled=true` to break CPA affinity. The following inspection consumes an owned enable permission while retaining priority `-1` until the deadline. Terminal TOS disables are never released by this flow.
+- The usage plugin observes Antigravity failures passively. It has no network-switching responsibility and never launches external commands.
+- **v0.4.11:** Antigravity HTTP 403 uses a separate default-on trigger for the same persistent pool lock and manual restore. With the trigger off, non-TOS 403s keep their timed rest. Structured TOS violations are never auto-enabled, even by pool restore.
+- **v0.4.10:** an Antigravity HTTP 429 with structured Google `ErrorInfo.reason=QUOTA_EXHAUSTED` places only that credential in a 16-hour managed rest. Other 429s retain the manual full-pool lock when `pool_lock_429_enabled` is true. Codex is unaffected.
 - Credential updates preserve the complete auth document and change only managed scheduling fields.
 - Nested backup files are excluded from scheduling and writeback.
 - Credentials within the same tier remain available to CPA's normal round-robin selection.
@@ -43,7 +44,8 @@ plugins:
     credential-tier-router:
       enabled: true
       auto_apply: false
-      pool_lock_429_enabled: true # turn off temporarily for client/text-rule debugging
+      pool_lock_429_enabled: true # unclassified 429
+      pool_lock_403_enabled: true # any failed AG HTTP 403
       strategy: quota_bands
       active_pool_size: 4 # per-provider admission target; zero disables pool management
       interval_minutes: 15
@@ -54,15 +56,19 @@ plugins:
       geo400_rest_hours: 2
 ```
 
-`active_pool_size` sets the Primary admission target independently for each configured provider. `rest_duration_hours` controls the Antigravity post-exhaustion hold. The usage plugin matches failed Antigravity records with HTTP403 regardless of body, or HTTP400 whose body contains both `FAILED_PRECONDITION` and `User location is not supported for the API use.` (case-insensitive). Both use `geo400_rest_hours` (default2 hours).
+`active_pool_size` sets the Primary admission target independently for each configured provider. `rest_duration_hours` controls the Antigravity post-exhaustion hold. The single-account fallback for non-TOS HTTP 403 (with 403 pooling off) and HTTP 400 containing both `FAILED_PRECONDITION` and `User location is not supported for the API use.` (case-insensitive) uses `geo400_rest_hours` (default 2 hours).
 
 The first configuration card contains the original policies and base settings. The second, independent **在岗与休眠** card contains the worker target, exhaustion-rest duration, and Geo-400 rest duration.
 
-### Antigravity429 manual pool lock (v0.4.9)
+### Antigravity 403/429: quota rest and manual pool lock
 
-With `pool_lock_429_enabled: true` (the default), every failed Antigravity usage record with status429 triggers the lock, regardless of body, trigger account, configured provider selection, Auto Apply or worker target. Genuine quota429 also triggers it. The persistent flag has **no expiration**: fifteen-minute inspections, two-hour rests, quota200, Apply and plugin reload cannot unlock it. Automatic AG quota probes are skipped while locked; Codex retains its normal policy. Newly discovered AG credentials are paused and require separate enablement after release.
+An HTTP 429 with an exact `type.googleapis.com/google.rpc.ErrorInfo` and `reason: QUOTA_EXHAUSTED` uses a fixed 16-hour managed rest for that credential. It is initially hard-disabled with a persisted `needs_unpause` flag. Periodic inspection consumes that one-shot permission on disk before clearing the hard-disable, retaining priority `-1` until the deadline. Manual pool restore is fenced by the durable routing lock: each successful enable keeps its file-side UUID but marks it as already released. The final unlock consumes those permissions, then removes the matching file-side markers. An interrupted cleanup leaves no usable authority. A hard pause starts with a durable pending UUIDv4 intent that grants no enable permission. Once the host write succeeds, the credential's `cpa_pause_id` becomes the active ledger `pause_id`. After a crash or uncertain host acknowledgement, the plugin adopts an exact matching pending UUID on a disabled, paused credential, with the original rest deadline. It never adopts an arbitrary historical UUID. If the ledger write fails, the plugin restores the prior credential document only if it still matches the just-written projection; a rollback failure or intervening edit is reported without granting new enable permission. Planning, extending and clearing an existing managed-rest hard-disable require both IDs to match. Missing IDs and stale historical copies do not grant enablement, even if the rest deadline was reused. If the credential write fails after consumption, that rest does not grant another enable attempt. Manual pool restore never hard-disables an already restored credential again as compensation for another credential's failure. Later manual disables are not reversed; legacy rests without the flag never grant enable permission. A late structured quota event can still record a rest for a credential that the full-pool latch disabled, provided the lock snapshot records it as previously enabled or it already has a pending owned unpause. A quota 429 extends shorter existing rests to at least 16 hours from the event; a longer existing rest is never shortened. The pool-lock toggle does not disable this per-credential rest.
 
-The **429 全池熔断保护** toggle saves immediately. Set `pool_lock_429_enabled: false` temporarily while debugging a new client's text rules: subsequent429 events skip the pool lock and do not change auth files. Switch it back on for production. Missing options in old configs/state default to true; explicit false survives restart. Turning protection off **does not unlock an existing latch**, nor change native429 stop/cooldown or ordinary400/403 behavior. Protection-only saves do not rebalance workers or reset the inspection timer.
+With `pool_lock_429_enabled: true` (the default), other failed Antigravity HTTP 429 records, including malformed or unclassified bodies, trigger the full-pool lock. The persistent flag has **no expiration**: inspections, per-credential rests, quota200, Apply and plugin reload cannot unlock it. Automatic AG quota probes are skipped while locked; Codex retains its normal policy. Newly discovered AG credentials are paused and require separate enablement after release.
+
+The **429 全池熔断保护** toggle saves immediately. Set `pool_lock_429_enabled: false` temporarily while debugging a new client's text rules: subsequent unclassified 429 events skip the pool lock and do not change auth files; structured quota rests still apply. Switch it back on for production. Missing options in old configs/state default to true; explicit false survives restart. Turning protection off **does not unlock an existing latch**, nor change native 429 stop/cooldown or the separate 403 switch. Protection-only saves do not rebalance workers or reset the inspection timer.
+
+The **403 全池熔断保护** toggle independently controls future 403 trips. When on, any failed AG HTTP 403 uses the same persistent lock without creating a timed rest or filling a vacancy. The API keeps the existing `pool_locked_429` and snapshot keys for compatibility; `pool_lock_reason` records the first trigger (`403` or `429`). Both causes share `/pool/restore`. A later trigger cannot replace the original snapshot or let a concurrent restore unlock the pool. Turning either switch off never unlocks it.
 
 The dashboard shows a persistent warning and a confirmed manual-release action. The authenticated endpoint is:
 
@@ -70,7 +76,7 @@ The dashboard shows a persistent warning and a confirmed manual-release action. 
 POST /v0/management/plugins/credential-tier-router/pool/restore
 ```
 
-Manual restore uses the existing quota observations and scheduling policy, without making a model or quota request. It restores pre-lock eligible AG accounts to normal worker/reserve priorities; original external disables and still-active ordinary rests are preserved. It reads current auth documents rather than restoring old tokens/proxies. A new429 during restoration wins; partial failures retain the gate and reapply disables. Calling GET, saving settings or toggling a native account flag never clears the latch.
+Manual restore uses the existing quota observations and scheduling policy, without making a model or quota request. It restores pre-lock eligible AG accounts to normal worker/reserve priorities; original external disables and still-active ordinary rests are preserved. It reads current auth documents rather than restoring old tokens/proxies. Partial failure or process exit retains the routing gate and completed writes; maintenance does not reapply the blanket disable while restore is in progress. Retry resumes from the existing files; missing or unreadable snapshot entries keep the gate locked. A genuinely new lock-triggering 403 or 429 still wins and can reapply the protection projection. Calling GET, saving settings or toggling a native account flag never clears the latch.
 
 **Native cooldown side effect:** CPA8.0.70 `conductor_lifecycle.go` calls `clearCooldownStateForAuth` for disabled auths. This plugin does not call a cooldown-reset API, but the required hard disable can itself clear native runtime cooldowns. Strict cooldown preservation requires host changes; it is not an implementation guarantee.
 
@@ -78,12 +84,12 @@ Manual restore uses the existing quota observations and scheduling policy, witho
 
 ### Managed rest lifecycle
 
-1. A matching regional400 or failed Antigravity403 immediately writes `priority:-1` and `disabled:true` together and records a durable `geo400_rest_hours` deadline (default 2 hours). Reserve admission does not undo this hard-disable in the same event.
+1. A matching regional 400 or a non-TOS AG 403 with 403 pool protection off immediately writes `priority:-1` and `disabled:true` together and records a durable `geo400_rest_hours` deadline (default 2 hours). Reserve admission does not undo this hard-disable in the same event.
 2. The next inspection (default 15 minutes) writes `disabled:false`, retaining `priority:-1`. This recovery runs before slow quota probes, and also runs when ordinary Auto Apply is off; in that case only existing managed-rest credentials are touched, without reserve admission.
 3. During rest the page displays **强制休眠至…** with remaining time, even if the quota probe is unknown or retrying. Neither early quota recovery nor repeated errors extends/releases the existing rest.
 4. At or after the deadline, priority alone returns to a usable tier (normally Backup 200, or Primary 400 if an enabled pool has a vacancy). Failed writeback keeps durable recovery ownership for the next attempt or restart. Genuine external disables without managed-rest ownership are never cleared.
 
-HTTP403 handling includes identity-verification and TOS errors. Managed-rest recovery can release a native terminal disable; waiting two hours or receiving quota data does not establish that verification or a TOS suspension has been resolved.
+Structured `TOS_VIOLATION` events and native TOS file markers persist a terminal prohibition. It overrides the pre-lock snapshot and any old rest intent/UUID. Ordinary polling and `/pool/restore` never auto-enable that credential or grant a new managed-rest enable permission. TOS observations preserve an already terminal native credential file byte-for-byte. If the file lacks terminal TOS protection, they write the native marker and revoke the file-side UUID even if saving the plugin ledger fails. A successful quota check is not proof that a TOS suspension is resolved.
 
 Old network-control configuration fields are ignored on load and disappear on the next state save. There are no network commands, return timers, network management routes, or network controls.
 
@@ -104,7 +110,7 @@ vacancies = max(0, active_pool_size - surviving members)
 - **Resize:** increasing the target fills additional vacancies; reducing it to a positive number never evicts surviving workers. For example, 4→2 retains all four until departures drain the excess. The target is therefore not a hard cap during shrink or migration. Setting it to **0 explicitly opts out**: policies directly assign tiers and the sticky-worker guarantee is disabled.
 - **Migrate/restart:** only a missing provider entry bootstraps from existing priority-400 workers, including unprobed ones. An initialized empty pool stays initialized. A preserved state file survives restarts/hot reloads; existing membership repairs drifted auth priorities. Removing the state file discards this identity. No attempt is made to reconstruct past workers from cumulative call counts.
 - **Commit/recover:** desired membership and quota/rest state are saved before auth writes. Departures are written before admissions; a failed write stops promotion. The next apply/reload replays the durable intent. A failed state save prevents promotion; unreadable/invalid state fails closed instead of overwriting it as a fresh installation. Successful complete inventory is required before treating an absent auth as deleted.
-- **Preview:** quota observations are refreshed, but membership and auth files are not changed. Automatic replay requires `auto_apply: true`; explicit Apply is available otherwise. Passive regional400/403 safety retirement remains independent of Auto Apply.
+- **Preview:** quota observations are refreshed; it does not apply tiers or membership changes. A native TOS observation may still persist a terminal disable. Automatic replay requires `auto_apply: true`; explicit Apply is available otherwise. Passive regional400/403 safety retirement remains independent of Auto Apply.
 
 This prevents plugin-induced worker churn; it does not pin individual conversations inside CPA or guarantee an upstream provider's Prompt Cache lifetime. CPA still selects among the surviving Primary workers.
 
@@ -129,7 +135,7 @@ Go 1.24 and a C compiler are required because CPA's native plugin ABI uses cgo.
 make test
 make vet
 go test -race ./...
-make package VERSION=0.4.9
+make package VERSION=0.4.11
 ```
 
 The package target writes a platform zip and checksum into `dist/`.

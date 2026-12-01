@@ -16,16 +16,21 @@ import (
 )
 
 type authFile struct {
-	Name        string `json:"name"`
-	AuthIndex   string `json:"auth_index"`
-	Type        string `json:"type,omitempty"`
-	Provider    string `json:"provider,omitempty"`
-	Status      string `json:"status,omitempty"`
-	Disabled    bool   `json:"disabled"`
-	Unavailable bool   `json:"unavailable"`
-	Priority    int    `json:"priority"`
-	Account     string `json:"account,omitempty"`
-	Email       string `json:"email,omitempty"`
+	Name                string `json:"name"`
+	Path                string `json:"path,omitempty"`
+	AuthIndex           string `json:"auth_index"`
+	Type                string `json:"type,omitempty"`
+	Provider            string `json:"provider,omitempty"`
+	Status              string `json:"status,omitempty"`
+	StatusMessage       string `json:"status_message,omitempty"`
+	Disabled            bool   `json:"disabled"`
+	Unavailable         bool   `json:"unavailable"`
+	Priority            int    `json:"priority"`
+	Account             string `json:"account,omitempty"`
+	Email               string `json:"email,omitempty"`
+	RestPauseMarker     string `json:"-"`
+	RestPauseReadFailed bool   `json:"-"`
+	TOSForbidden        bool   `json:"-"`
 }
 
 type authDocument struct {
@@ -194,6 +199,16 @@ func providerOf(file authFile) string {
 	default:
 		return ""
 	}
+}
+
+// A nonempty but unindexed AG inventory is not proof of credential removal.
+func validateAGInventory(files []authFile) error {
+	for _, file := range files {
+		if providerOf(file) == "antigravity" && strings.TrimSpace(file.AuthIndex) == "" {
+			return errPoolInventoryNotReady
+		}
+	}
+	return nil
 }
 
 func managedAuthFile(file authFile) bool {

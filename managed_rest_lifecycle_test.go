@@ -82,8 +82,8 @@ func TestManagedRestExactExpiryAndStaleZeroCannotRearm(t *testing.T) {
 		for _, offset := range []time.Duration{-time.Nanosecond, 0, time.Nanosecond} {
 			for _, remaining := range []*int{nil, ptrInt(0), ptrInt(75)} {
 				cfg := defaultSettings()
-				cache := map[string]quotaSnapshot{"a": {Status: quotaReady, Remaining: remaining, RestUntil: &deadline, ManagedRest: true, ObservedAt: deadline.Add(-time.Hour)}}
-				result, _ := planPool(cfg, []authFile{{AuthIndex: "a", Provider: "antigravity", Name: "a.json", Priority: -1, Disabled: disabled}}, cache, map[string]activePoolState{"antigravity": {}}, deadline.Add(offset))
+				cache := map[string]quotaSnapshot{"a": {Status: quotaReady, Remaining: remaining, RestUntil: &deadline, ManagedRest: true, NeedsUnpause: disabled, PauseID: fixturePauseID, ObservedAt: deadline.Add(-time.Hour)}}
+				result, _ := planPool(cfg, []authFile{{AuthIndex: "a", Provider: "antigravity", Name: "a.json", Priority: -1, Disabled: disabled, RestPauseMarker: fixturePauseID}}, cache, map[string]activePoolState{"antigravity": {}}, deadline.Add(offset))
 				c := result.Credentials[0]
 				if c.ProposedDisabled {
 					t.Fatalf("managed rest still disabled: %+v", c)
@@ -115,10 +115,10 @@ func TestManagedRestRecoveryIsScopedEvenWithAutomationOff(t *testing.T) {
 	r, h := reviewRuntime(t, 6)
 	r.state.Settings.AutoApply = false
 	// No bootstrap has occurred. Only a is owned; b is externally disabled.
-	stickySetAuth(t, h, "a", map[string]any{"disabled": true, "priority": -1})
-	stickySetAuth(t, h, "b", map[string]any{"disabled": true, "priority": -1})
 	until := time.Now().Add(time.Hour)
-	r.state.Quota["a"] = quotaSnapshot{RestUntil: &until, ManagedRest: true, Status: quotaUnknown}
+	stickySetAuth(t, h, "a", map[string]any{"disabled": true, "priority": -1, "cpa_pause_id": fixturePauseID})
+	stickySetAuth(t, h, "b", map[string]any{"disabled": true, "priority": -1})
+	r.state.Quota["a"] = quotaSnapshot{RestUntil: &until, ManagedRest: true, NeedsUnpause: true, PauseID: fixturePauseID, Status: quotaUnknown}
 	r.state.Quota["b"] = quotaSnapshot{RestUntil: &until, ManagedRest: false, Status: quotaUnknown}
 	// Recovery ownership is serviced even after the provider is deselected.
 	r.state.Settings.Providers = []string{"codex"}
@@ -167,7 +167,7 @@ func TestManagedRestPreviewCannotGrantRecoveryWritePermission(t *testing.T) {
 	assertManagedProjection(t, h, "a", false, 400)
 }
 
-func TestManagedRestWriteFailuresReplayBothPhasesAfterRestart(t *testing.T) {
+func TestManagedRestWriteFailuresFailSafeAcrossRestart(t *testing.T) {
 	for _, expiry := range []bool{false, true} {
 		t.Run(map[bool]string{false: "clear_disable", true: "restore_priority"}[expiry], func(t *testing.T) {
 			r, h := reviewRuntime(t, 5)
@@ -198,7 +198,10 @@ func TestManagedRestWriteFailuresReplayBothPhasesAfterRestart(t *testing.T) {
 			if expiry {
 				priority = 200
 			}
-			assertManagedProjection(t, h, "a", false, priority)
+			if q.NeedsUnpause {
+				t.Fatal("failed projection left outstanding enable permission")
+			}
+			assertManagedProjection(t, h, "a", !expiry, priority)
 			stickyMembers(t, restarted, "b", "c", "d", "e")
 		})
 	}

@@ -32,9 +32,10 @@ type runtime struct {
 	nextProbe *time.Time
 	geoNow    func() time.Time
 
-	closed          bool
-	pool429Pending  bool
-	pool429Revision uint64
+	closed            bool
+	pool429Pending    bool
+	poolPendingReason string
+	pool429Revision   uint64
 }
 
 func newRuntime(host hostAPI) *runtime {
@@ -162,6 +163,12 @@ func (r *runtime) configure(config settings) error {
 			return fmt.Errorf("save state: %w", err)
 		}
 		r.recordHistory("429启动保护", 0, 1, "状态重写失败；保留调度拒绝闸与人工恢复端点："+safeError(err))
+	}
+	r.commitMu.Lock()
+	restErr := r.recoverRestPauseIntents(context.Background())
+	r.commitMu.Unlock()
+	if restErr != nil {
+		r.recordHistory("TOS启动保护", 0, 1, safeError(restErr))
 	}
 	if r.poolLocked429() {
 		if err := r.enforcePoolLock429(context.Background()); err != nil {
@@ -295,7 +302,7 @@ func (r *runtime) dashboard(ctx context.Context) (dashboardState, error) {
 	history := append([]historyEntry(nil), r.state.History...)
 	next := r.nextProbe
 	locked := r.state.PoolLocked429 || r.pool429Pending
-	since, generation := r.state.Pool429Since, r.state.Pool429Generation
+	since, generation, reason := r.state.Pool429Since, r.state.Pool429Generation, firstText(r.state.PoolLockReason, r.poolPendingReason)
 	r.mu.Unlock()
 	if locked || len(latest.Credentials) == 0 {
 		var err error
@@ -308,7 +315,7 @@ func (r *runtime) dashboard(ctx context.Context) (dashboardState, error) {
 	if locked {
 		status = "pool_locked_429"
 	}
-	return dashboardState{PoolLocked429: locked, Pool429Since: since, Pool429Generation: generation, PluginStatus: status, Settings: cfg, Plan: latest, History: history, NextProbeAt: next}, nil
+	return dashboardState{PoolLockReason: reason, PoolLocked429: locked, Pool429Since: since, Pool429Generation: generation, PluginStatus: status, Settings: cfg, Plan: latest, History: history, NextProbeAt: next}, nil
 }
 
 func (r *runtime) inspect(ctx context.Context) (plan, error) {
@@ -374,6 +381,9 @@ func (r *runtime) run(ctx context.Context, apply bool, trigger string) (plan, er
 	if err != nil {
 		return plan{}, err
 	}
+	if err := validateAGInventory(files); err != nil {
+		return plan{}, err
+	}
 	r.mu.Lock()
 	cfg := r.state.Settings
 	cache := cloneQuota(r.state.Quota)
@@ -416,12 +426,14 @@ func failedQuota(previous quotaSnapshot, probeErr error, threshold int, now time
 		status = quotaUnknown
 	}
 	return quotaSnapshot{
-		ObservedAt:  now,
-		Status:      status,
-		FailCount:   failCount,
-		LastError:   message,
-		RestUntil:   previous.RestUntil,
-		ManagedRest: previous.ManagedRest,
+		ObservedAt:   now,
+		Status:       status,
+		FailCount:    failCount,
+		LastError:    message,
+		RestUntil:    previous.RestUntil,
+		ManagedRest:  previous.ManagedRest,
+		NeedsUnpause: previous.NeedsUnpause,
+		PauseID:      previous.PauseID,
 	}
 }
 
@@ -477,7 +489,8 @@ func (r *runtime) applyPlan(ctx context.Context, files []authFile, result plan) 
 	return r.applyPlanWithPoolLock(ctx, files, result, false)
 }
 
-// allowLocked is reserved for the explicit manual restore while the routing gate stays closed.
+// Explicit restore retains the routing lock and consumes rest permissions in
+// the final state commit; successful writes mark pause IDs as released.
 func (r *runtime) applyPlanWithPoolLock(ctx context.Context, files []authFile, result plan, allowLocked bool) error {
 	byIndex := make(map[string]authFile, len(files))
 	for _, file := range files {
@@ -514,13 +527,51 @@ func (r *runtime) applyPlanWithPoolLock(ctx context.Context, files []authFile, r
 		if err := json.Unmarshal(document.JSON, &root); err != nil {
 			return err
 		}
-		if !credential.ProposedDisabled && !file.Disabled && root["disabled"] == true {
+		if root == nil {
+			return fmt.Errorf("credential %s document is not a JSON object", credential.AuthIndex)
+		}
+		if providerOf(file) == "antigravity" {
+			forbidden, err := r.mergeTOS(ctx, credential.AuthIndex, nativeTOSForbidden(root) || nativeTOSStatus(file.StatusMessage))
+			if err == nil && !forbidden && !credential.ProposedDisabled {
+				forbidden, err = r.mergeCurrentTOS(ctx, credential.AuthIndex, root)
+			}
+			if err != nil {
+				return err
+			}
+			if forbidden {
+				if !credential.ProposedDisabled {
+					return fmt.Errorf("TOS credential %s cannot be enabled; replan required", credential.AuthIndex)
+				}
+				continue // The terminal projection already used the current file.
+			}
+		}
+		currentDisabled, isBoolean := root["disabled"].(bool)
+		if root["disabled"] != nil && !isBoolean {
+			return fmt.Errorf("credential %s disabled field is not boolean", credential.AuthIndex)
+		}
+		if !credential.ProposedDisabled && !file.Disabled && currentDisabled {
 			return fmt.Errorf("credential %s was disabled after planning", credential.AuthIndex)
+		}
+		consume := !credential.ProposedDisabled && (credential.Quota.NeedsUnpause || file.RestPauseMarker != "")
+		if !credential.ProposedDisabled && currentDisabled && (!allowLocked || consume) && !ownsRestDisable(root, file.RestPauseMarker) {
+			err := fmt.Errorf("credential %s no longer has its managed-rest pause marker", credential.AuthIndex)
+			if !allowLocked {
+				return errors.Join(err, r.consumeUnpause(credential.AuthIndex))
+			}
+			return err // Preserve the mismatch for the next restore planner to exclude.
 		}
 		root["priority"] = credential.ProposedTier.priority()
 		// Enablement and tier are independent. Only the usage-event transaction
 		// hard-disables a managed geo rest; inspections retain priority=-1.
 		root["disabled"] = credential.ProposedDisabled
+		if !credential.ProposedDisabled {
+			if allowLocked && credential.Quota.NeedsUnpause && root["cpa_pause_id"] == credential.Quota.PauseID && credential.Quota.PauseID != "" {
+				root["cpa_pause_restored"] = true
+			} else if !allowLocked {
+				delete(root, "cpa_pause_id")
+				delete(root, "cpa_pause_restored")
+			}
+		}
 		root["credential_tier_router"] = map[string]any{
 			"managed": true, "tier": credential.ProposedTier, "updated_at": time.Now().UTC().Format(time.RFC3339),
 		}
@@ -528,9 +579,45 @@ func (r *runtime) applyPlanWithPoolLock(ctx context.Context, files []authFile, r
 		if err != nil {
 			return err
 		}
+		if consume && !allowLocked {
+			// Spend the permission durably first. A failed auth write must
+			// leave the credential disabled, never leave stale enable rights.
+			if err := r.consumeUnpause(credential.AuthIndex); err != nil {
+				return err
+			}
+		}
+		if providerOf(file) == "antigravity" && !credential.ProposedDisabled {
+			r.mu.Lock()
+			pending := r.pool429Pending
+			forbidden := !r.state.TOSForbidden[credential.AuthIndex].IsZero()
+			r.mu.Unlock()
+			if pending || forbidden {
+				return errPool429Changed
+			}
+		}
 		if err := r.host.saveAuth(ctx, firstText(document.Name, file.Name), updated); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// Call under commitMu, before applying an enable projection. On a state
+// write failure the caller must not write the credential.
+func (r *runtime) consumeUnpause(index string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	q := r.state.Quota[index]
+	if !q.NeedsUnpause {
+		return nil
+	}
+	priorID := q.PauseID
+	q.NeedsUnpause, q.PauseID = false, ""
+	r.state.Quota[index] = q
+	if err := r.store.save(r.state); err != nil {
+		q.NeedsUnpause, q.PauseID = true, priorID
+		r.state.Quota[index] = q
+		return fmt.Errorf("persist consumed rest permission for %s: %w", index, err)
 	}
 	return nil
 }
@@ -547,8 +634,8 @@ func (r *runtime) updateSettings(next settings) error {
 	r.mu.Lock()
 	previous := r.state.Settings
 	policy := next
-	policy.PoolLock429Enabled = previous.PoolLock429Enabled
-	protectionOnly := previous.PoolLock429Enabled != next.PoolLock429Enabled && reflect.DeepEqual(previous, policy)
+	policy.PoolLock429Enabled, policy.PoolLock403Enabled = previous.PoolLock429Enabled, previous.PoolLock403Enabled
+	protectionOnly := (previous.PoolLock429Enabled != next.PoolLock429Enabled || previous.PoolLock403Enabled != next.PoolLock403Enabled) && reflect.DeepEqual(previous, policy)
 	r.state.Settings = next
 	err := r.store.save(r.state)
 	if err != nil {

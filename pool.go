@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"time"
@@ -177,7 +178,7 @@ func planPool(cfg settings, files []authFile, cache map[string]quotaSnapshot, po
 	byID := make(map[string]authFile, len(files))
 	for _, file := range files {
 		provider := providerOf(file)
-		if !managedAuthFile(file) || !selected[provider] {
+		if !managedAuthFile(file) || file.AuthIndex == "" || !selected[provider] || file.RestPauseReadFailed {
 			continue
 		}
 		byID[file.AuthIndex] = file
@@ -187,9 +188,13 @@ func planPool(cfg settings, files []authFile, cache map[string]quotaSnapshot, po
 		restExpired := managedRest && !quota.RestUntil.After(now)
 		// disabled breaks CPA session affinity once; a managed rest is thereafter
 		// enforced by priority alone. Never enable an externally disabled file.
-		effectiveDisabled := file.Disabled && !managedRest
+		ownsDisable := managedRest && quota.NeedsUnpause && file.RestPauseMarker != "" && file.RestPauseMarker == quota.PauseID
+		effectiveDisabled := file.TOSForbidden || (file.Disabled && !ownsDisable)
+		if effectiveDisabled {
+			quota.NeedsUnpause, quota.PauseID = false, "" // A replaced or externally disabled file cannot inherit ownership.
+		}
 		current := tierFromPriority(file.Priority, effectiveDisabled)
-		if restExpired && current == tierPaused {
+		if restExpired && !effectiveDisabled && current == tierPaused {
 			current = tierRegular
 		}
 		if restExpired && quota.Remaining != nil && *quota.Remaining <= 0 && !quota.ObservedAt.After(*previousRest) {
@@ -206,16 +211,17 @@ func planPool(cfg settings, files []authFile, cache map[string]quotaSnapshot, po
 		planningFile := file
 		planningFile.Disabled = effectiveDisabled
 		proposed, reason := chooseTier(cfg, planningFile, current, quota, now)
-		if provider == "antigravity" && cfg.Strategy == strategyManual && proposed == tierPaused && quota.RestUntil == nil {
+		if provider == "antigravity" && !file.TOSForbidden && cfg.Strategy == strategyManual && proposed == tierPaused && quota.RestUntil == nil {
 			if applyAntigravityRest(&cfg, file, tierPaused, &quota, now) {
 				reason = fmt.Sprintf("手动暂停，休眠至 %s", quota.RestUntil.UTC().Format(time.RFC3339))
 			}
 		}
-		if restExpired && proposed != tierPaused {
+		if restExpired && !effectiveDisabled && proposed != tierPaused {
 			// Keep ownership durable until the enabling write has succeeded.
 			// Otherwise a crash between intent and projection strands this file
 			// as an apparently external disable on restart.
 			quota.RestUntil, quota.ManagedRest = previousRest, true
+			quota.NeedsUnpause, quota.PauseID = cache[file.AuthIndex].NeedsUnpause, cache[file.AuthIndex].PauseID
 		}
 		cache[file.AuthIndex] = quota
 		credentials = append(credentials, credentialState{
@@ -249,6 +255,22 @@ func planPool(cfg settings, files []authFile, cache map[string]quotaSnapshot, po
 	}
 	sortCredentials(result.Credentials)
 	return result, next
+}
+
+// Consume the one-shot enable permission only after the projection succeeds.
+func finishManagedRestProjection(cache map[string]quotaSnapshot, result plan) {
+	for i := range result.Credentials {
+		c := &result.Credentials[i]
+		q := cache[c.AuthIndex]
+		if c.ProposedDisabled || (c.Disabled && !c.Changed) || !q.ManagedRest || q.RestUntil == nil {
+			continue
+		}
+		q.NeedsUnpause, q.PauseID = false, ""
+		if !c.Unavailable && c.ProposedTier != tierPaused && !q.RestUntil.After(result.GeneratedAt) {
+			q.RestUntil, q.ManagedRest = nil, false
+		}
+		cache[c.AuthIndex], c.Quota = q, q
+	}
 }
 
 // reconcileActivePool is immediate, cache-only reconciliation; it never waits
@@ -287,12 +309,22 @@ func (r *runtime) commitPoolTransition(ctx context.Context, observations map[str
 	if err != nil {
 		return plan{}, err
 	}
+	if err := validateAGInventory(files); err != nil {
+		return plan{}, err // Do not recover pending intents or persist an incomplete view.
+	}
+	if apply {
+		if err := r.recoverRestPauseIntents(ctx); err != nil {
+			return plan{}, err
+		}
+	}
 	r.mu.Lock()
 	cfg := normalizeSettings(r.state.Settings)
 	cache := cloneQuota(r.state.Quota)
 	pools := cloneActivePool(r.state.ActivePool)
 	locked := r.state.PoolLocked429 || r.pool429Pending
+	pending := maps.Clone(r.state.PendingRestPauses)
 	r.mu.Unlock()
+	files = slices.DeleteFunc(slices.Clone(files), func(f authFile) bool { return pending[f.AuthIndex].PauseID != "" })
 	ag := map[string]bool{}
 	for _, file := range files {
 		ag[file.AuthIndex] = providerOf(file) == "antigravity"
@@ -304,11 +336,14 @@ func (r *runtime) commitPoolTransition(ctx context.Context, observations map[str
 		// A geo rest committed while probing is newer than this observation.
 		// Keep even an expired deadline until planPool resolves its ownership.
 		if previous := cache[id]; previous.RestUntil != nil {
-			observation.RestUntil, observation.ManagedRest = previous.RestUntil, previous.ManagedRest
+			observation.RestUntil, observation.ManagedRest, observation.NeedsUnpause, observation.PauseID = previous.RestUntil, previous.ManagedRest, previous.NeedsUnpause, previous.PauseID
 		}
 		cache[id] = observation
 	}
 	observedCache := cloneQuota(cache)
+	if err := r.readRestPauseMarkers(ctx, files, cache); err != nil {
+		return plan{}, err
+	}
 	planningConfig := cfg
 	if locked {
 		files = slices.DeleteFunc(slices.Clone(files), func(f authFile) bool { return providerOf(f) == "antigravity" })
@@ -336,7 +371,7 @@ func (r *runtime) commitPoolTransition(ctx context.Context, observations map[str
 		result.Changes = 0
 		for i := range result.Credentials {
 			c := &result.Credentials[i]
-			if managedOnly && cfg.ActivePoolSize > 0 && c.ProposedTier != tierPaused {
+			if managedOnly && cfg.ActivePoolSize > 0 && !c.ProposedDisabled && c.ProposedTier != tierPaused {
 				c.ProposedTier = tierBackup
 				if slices.Contains(pools[c.Provider].Members, c.AuthIndex) {
 					c.ProposedTier = tierPrimary
@@ -359,6 +394,7 @@ func (r *runtime) commitPoolTransition(ctx context.Context, observations map[str
 		// managed-rest write permission to the background recovery worker.
 		cache = observedCache
 	}
+	r.stripForbiddenRest(cache)
 	r.state.Quota = cache
 	if apply {
 		r.state.ActivePool = next
@@ -380,14 +416,8 @@ func (r *runtime) commitPoolTransition(ctx context.Context, observations map[str
 			return plan{}, err
 		}
 		r.mu.Lock()
-		for i := range result.Credentials {
-			c := &result.Credentials[i]
-			q := r.state.Quota[c.AuthIndex]
-			if !c.Unavailable && c.ProposedTier != tierPaused && q.ManagedRest && q.RestUntil != nil && !q.RestUntil.After(result.GeneratedAt) {
-				q.RestUntil, q.ManagedRest = nil, false
-				r.state.Quota[c.AuthIndex] = q
-				c.Quota = q
-			}
+		if !r.state.PoolLocked429 && !r.pool429Pending {
+			finishManagedRestProjection(r.state.Quota, result)
 		}
 		r.mu.Unlock()
 		r.recordHistory(trigger, result.Changes, result.Unknown, historySummary(result))

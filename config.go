@@ -13,7 +13,7 @@ const (
 	pluginID = "credential-tier-router"
 )
 
-var pluginVersion = "0.4.9"
+var pluginVersion = "0.4.11"
 
 type strategyName string
 
@@ -27,6 +27,7 @@ const (
 type settings struct {
 	AutoApply          bool                `json:"auto_apply"`
 	PoolLock429Enabled bool                `json:"pool_lock_429_enabled"`
+	PoolLock403Enabled bool                `json:"pool_lock_403_enabled"`
 	Strategy           strategyName        `json:"strategy"`
 	ActivePoolSize     int                 `json:"active_pool_size"`
 	IntervalMinutes    int                 `json:"interval_minutes"`
@@ -42,6 +43,7 @@ func defaultSettings() settings {
 	return settings{
 		AutoApply:          false,
 		PoolLock429Enabled: true,
+		PoolLock403Enabled: true,
 		Strategy:           strategyQuota,
 		ActivePoolSize:     4,
 		IntervalMinutes:    15,
@@ -150,6 +152,13 @@ func parsePluginConfig(raw []byte) (settings, error) {
 			return settings{}, errors.New("pool_lock_429_enabled must be true or false")
 		}
 		cfg.PoolLock429Enabled = enabled
+	}
+	if value := values["pool_lock_403_enabled"]; value != "" {
+		enabled, err := strconv.ParseBool(value)
+		if err != nil {
+			return settings{}, errors.New("pool_lock_403_enabled must be true or false")
+		}
+		cfg.PoolLock403Enabled = enabled
 	}
 	if value := values["strategy"]; value != "" {
 		cfg.Strategy = strategyName(value)
