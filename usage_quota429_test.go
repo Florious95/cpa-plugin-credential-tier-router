@@ -40,7 +40,7 @@ func TestQuota429ManagedRest(t *testing.T) {
 		t.Fatal(err)
 	}
 	q := state.Quota["fixture"]
-	if r.poolLocked429() || state.PoolLocked429 || state.Pool429Generation != 0 || !q.ManagedRest || q.RestUntil == nil || !q.RestUntil.Equal(now.Add(16*time.Hour)) || !h.file.Disabled || h.file.Priority != -1 {
+	if r.poolLocked429() || state.PoolLocked429 || state.Pool429Generation != 0 || !q.ManagedRest || q.RestUntil == nil || !q.RestUntil.Equal(now.Add(4*time.Hour)) || !h.file.Disabled || h.file.Priority != -1 {
 		t.Fatalf("expected persisted single-credential rest without a pool lock; quota=%+v disabled=%v priority=%d", q, h.file.Disabled, h.file.Priority)
 	}
 	if err := r.scheduledInspection(ctx, false); err != nil {
@@ -256,7 +256,7 @@ func TestQuota429FailedRenewalKeepsPreviousDeadlineAndMarker(t *testing.T) {
 	}
 	q := state.Quota["a"]
 	after, err := h.getAuth(ctx, "a")
-	if err != nil || string(after.JSON) != string(before.JSON) || !q.NeedsUnpause || !q.RestUntil.Equal(started.Add(16*time.Hour)) {
+	if err != nil || string(after.JSON) != string(before.JSON) || !q.NeedsUnpause || !q.RestUntil.Equal(started.Add(4*time.Hour)) {
 		t.Fatalf("failed renewal desynchronized marker and ledger: %+v / %v", q, err)
 	}
 	if err := newRuntime(h).scheduledInspection(ctx, false); err != nil {
@@ -341,7 +341,7 @@ func TestLateQuota429OnPoolOwnedDisableSurvivesRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	q := r.state.Quota[id]
-	if !r.poolLocked429() || r.state.Pool429Generation != gen || !q.NeedsUnpause || q.RestUntil == nil || !q.RestUntil.Equal(now.Add(16*time.Hour)) {
+	if !r.poolLocked429() || r.state.Pool429Generation != gen || !q.NeedsUnpause || q.RestUntil == nil || !q.RestUntil.Equal(now.Add(4*time.Hour)) {
 		t.Fatalf("late quota event failed to persist rest while preserving the existing lock: %+v", q)
 	}
 	if _, err := r.restorePool429(ctx); err != nil {
