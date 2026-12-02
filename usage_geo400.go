@@ -135,7 +135,7 @@ func (r *runtime) readRestPauseMarkers(ctx context.Context, files []authFile, ca
 
 func eventRestUntil(quota quotaSnapshot, now time.Time, duration time.Duration, status int) time.Time {
 	until := now.Add(duration)
-	// Ordinary errors preserve an active rest; quota 429 guarantees at least 16 hours.
+	// Ordinary errors preserve an active rest; quota 429 enforces its minimum duration.
 	if quota.RestUntil != nil && quota.RestUntil.After(now) &&
 		(status != 429 || quota.RestUntil.After(until)) {
 		until = *quota.RestUntil
@@ -243,7 +243,7 @@ func (r *runtime) handleUsage(ctx context.Context, raw []byte) error {
 		if !isGoogleQuotaExhausted(event.Failure.Body) {
 			return r.tripPool429(ctx)
 		}
-		trigger, restDuration = "额度429", 16*time.Hour
+		trigger, restDuration = "额度429", 4*time.Hour
 	case 403:
 		index := firstText(event.AuthIndex, event.AuthID)
 		var tosIndex string

@@ -65,7 +65,7 @@ func TestQuota429RecoversPauseAcrossKilledProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	q := x.state.Quota["a"]
-	if !q.ManagedRest || q.NeedsUnpause || len(x.state.PendingRestPauses) != 0 || q.RestUntil == nil || q.RestUntil.Sub(interrupted.PendingRestPauses["a"].At) != 16*time.Hour {
+	if !q.ManagedRest || q.NeedsUnpause || len(x.state.PendingRestPauses) != 0 || q.RestUntil == nil || q.RestUntil.Sub(interrupted.PendingRestPauses["a"].At) != 4*time.Hour {
 		t.Fatalf("recovered pause did not reach phase two: %+v", q)
 	}
 	assertManagedProjection(t, h, "a", false, -1)
